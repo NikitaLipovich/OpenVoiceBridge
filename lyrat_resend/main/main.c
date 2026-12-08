@@ -1620,13 +1620,6 @@ static esp_err_t audio_init(void)
             .invert_flags = { .mclk_inv = false, .bclk_inv = false, .ws_inv = false },
         },
     };
-#ifndef BENCH_I2S_PLL_CLOCK
-    // MCLK = 256 x 16 kHz = 4.096 MHz. From the default 160 MHz PLL that is a fractional divider (39.0625): the ES8388
-    // DAC gets a jittery master clock, heard in the headphones as crackle though the data on the bus is clean (the S3
-    // tap records it clean). The audio PLL makes the exact frequency.
-    i2s_cfg.clk_cfg.clk_src = I2S_CLK_SRC_APLL;
-#endif
-    ESP_LOGI(TAG, "I2S clock source %s", i2s_cfg.clk_cfg.clk_src == I2S_CLK_SRC_APLL ? "APLL" : "PLL");
 
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(tx_handle, &i2s_cfg));
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(rx_handle, &i2s_cfg));
