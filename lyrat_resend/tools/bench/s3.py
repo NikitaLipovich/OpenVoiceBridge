@@ -30,6 +30,18 @@ from serial_watch import SerialWatch  # noqa: E402
 
 S3_VID = 0x303A
 S3_DIR = REPO_DIR / "s3_eth_bridge"
+
+
+def build_args():
+    """idf.py arguments of the S3 build for the hardware in BENCH_HW: "" for the LyraT bench, a build of its own with
+    32-bit bus slots for U1 of variant D (fw.py --hw d, docs/U1_STEP1.md)."""
+    if os.environ.get("BENCH_HW", "lyrat") == "d":
+        return "-B '%s' -D SDKCONFIG='%s' -D S3_BUS_SLOT_BITS=32" % (S3_DIR / "build_d", S3_DIR / "sdkconfig.d")
+    return ""
+
+
+def build_dir():
+    return S3_DIR / ("build_d" if os.environ.get("BENCH_HW", "lyrat") == "d" else "build")
 FLASH_IMAGES = 3
 STAT = re.compile(r"stat up=(\d+) eth=(\w+) link=(\d) ip=(\S+)")
 # The fields after the head, each found on its own: a line from an older firmware lacks the newer ones, and an older S3
@@ -104,7 +116,7 @@ def parse_stat(line):
 
 
 def build():
-    res = idf("idf.py -C '%s' build" % S3_DIR, "s3-build")
+    res = idf("idf.py -C '%s' %s build" % (S3_DIR, build_args()), "s3-build")
     if res.returncode != 0:
         print((res.stdout + res.stderr)[-3000:])
     print("s3 build rc=%d" % res.returncode, flush=True)
@@ -130,7 +142,7 @@ def flash_usb(retries):
             print("s3 flash attempt %d: no port" % attempt, flush=True)
             time.sleep(3)
             continue
-        res = idf("idf.py -C '%s' -p %s flash" % (S3_DIR, port), "s3-flash-try%d" % attempt)
+        res = idf("idf.py -C '%s' %s -p %s flash" % (S3_DIR, build_args(), port), "s3-flash-try%d" % attempt)
         text = res.stdout + res.stderr
         rc = res.returncode
         if rc == 0 and text.count("Hash of data verified") < FLASH_IMAGES:

@@ -113,6 +113,12 @@ static const char *TAG = "s3eth";
 #define PIN_ETH_INT     GPIO_NUM_10
 
 #define SAMPLE_RATE     16000          // same as the LyraT: 16 kHz, 16-bit stereo, Philips
+// Slot width of the bus listened to: 16 on the LyraT, 32 on U1 of variant D (64 BCLK per frame for the PCM5102A and the
+// MEMS microphone; idf.py -D S3_BUS_SLOT_BITS=32, lyrat_resend/docs/U1_STEP1.md). The PC always gets 16-bit samples:
+// the top half of each 32-bit slot.
+#ifndef S3_BUS_SLOT_BITS
+#define S3_BUS_SLOT_BITS 16
+#endif
 #define DMA_FRAMES      240
 #define STATUS_MS       2000
 #define READ_TIMEOUT_MS 200
@@ -235,7 +241,11 @@ static esp_err_t listener_init(listener_t *l, i2s_port_t port, gpio_num_t din)
 
     i2s_std_config_t std = {
         .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(SAMPLE_RATE),
+#if S3_BUS_SLOT_BITS == 32
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO),
+#else
         .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
+#endif
         .gpio_cfg = {
             .mclk = I2S_GPIO_UNUSED,
             .bclk = PIN_I2S_BCK,
@@ -288,11 +298,21 @@ static void listener_task(void *arg)
     uint8_t *packet = malloc(HEADER_BYTES + bytes);
     configASSERT(packet);
     int16_t *buf = (int16_t *)(packet + HEADER_BYTES);
+#if S3_BUS_SLOT_BITS == 32
+    int32_t *words = malloc(bytes * 2);
+    configASSERT(words);
+#endif
     int sock = -1;      // created on first use: lwIP starts after these tasks
     for (;;) {
         size_t got = 0;
         // The timeout parameter is already in milliseconds.
+#if S3_BUS_SLOT_BITS == 32
+        esp_err_t err = i2s_channel_read(l->rx, words, bytes * 2, &got, READ_TIMEOUT_MS);
+        got /= 2;
+        for (size_t i = 0; i < got / sizeof(int16_t); i++) buf[i] = (int16_t)(words[i] >> 16);
+#else
         esp_err_t err = i2s_channel_read(l->rx, buf, bytes, &got, READ_TIMEOUT_MS);
+#endif
         if (err == ESP_ERR_TIMEOUT && got == 0) {
             l->timeouts++;
             continue;

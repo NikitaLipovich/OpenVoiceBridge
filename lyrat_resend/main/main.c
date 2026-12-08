@@ -66,9 +66,17 @@
 #include "esp_attr.h"
 #include "esp_heap_caps.h"
 
+// Board: the LyraT v4.3 (ES8388 codec) or U1 of variant D (MEMS microphone, PCM5102A; idf.py -D LYRAT_BOARD=u1)
+#ifndef BOARD_U1
+#define BOARD_U1 0
+#endif
+#if BOARD_U1
+#include "u1_audio.h"
+#else
 #include "esp_codec_dev.h"
 #include "esp_codec_dev_defaults.h"
 #include "es8388_codec.h"
+#endif
 
 #include "aec.h"
 #include "call_limit.h"
@@ -118,6 +126,7 @@ static void esco_print(void);     // goal 100, near process_cmd
 // LyraT v4.3 — hardware pins
 // ---------------------------------------------------------------------------
 
+#if !BOARD_U1
 #define I2C_PORT     I2C_NUM_0
 #define I2C_SDA_PIN  18
 #define I2C_SCL_PIN  23
@@ -130,12 +139,17 @@ static void esco_print(void);     // goal 100, near process_cmd
 #define I2S_DIN_PIN  GPIO_NUM_35
 
 #define PA_PIN       21
+#endif
 
 // ---------------------------------------------------------------------------
 // Audio parameters
 // ---------------------------------------------------------------------------
 
+#if BOARD_U1
+#define BT_DEVICE_NAME       "U1_Phone"        // a name of its own: the LyraT stays paired with the phone as the reference
+#else
 #define BT_DEVICE_NAME       "LyraT_Phone"
+#endif
 #define SAMPLE_RATE          16000
 #define SAMPLES_PER_FRAME    240            // 15ms @ 16kHz
 #define FRAME_BYTES_MONO     (SAMPLES_PER_FRAME * sizeof(int16_t))   // 480
@@ -188,8 +202,10 @@ static volatile int s_agc_reset_req = 1;
 // Global handles
 // ---------------------------------------------------------------------------
 
+#if !BOARD_U1
 static esp_codec_dev_handle_t  s_codec_dev   = NULL;
 static i2c_master_dev_handle_t s_es8388_i2c  = NULL;
+#endif
 static RingbufHandle_t         s_rb_call_rx  = NULL;  // BT → I2S TX (headphones)
 static RingbufHandle_t         s_rb_mic_tx   = NULL;  // I2S RX → BT (phone)
 
@@ -220,8 +236,14 @@ static bool          s_peers_from_nvs;    // the list above was stored, not seed
 static hfm_t             s_hfm;
 
 // --- Goal 111: microphone mute (mic_mute.h). Key "Rec" GPIO36 polled, green LED GPIO22 lit while muted. --------------
+#if BOARD_U1
+#define MM_KEY_PIN   (-1)              // U1 has no key and no LED on the 068 wiring: mute by command only
+#define MM_LED_PIN   (-1)
+#else
 #define MM_KEY_PIN   GPIO_NUM_36       // "Rec" of the LyraT v4.3: board pull-up, pressed = 0; input only, no internal pulls
 #define MM_LED_PIN   GPIO_NUM_22       // the green LED of the LyraT v4.3
+#endif
+static int mm_key_now(void) { return MM_KEY_PIN >= 0 && gpio_get_level((gpio_num_t)MM_KEY_PIN) == 0; }
 static mm_t              s_mm;
 static portMUX_TYPE      s_mm_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile uint32_t s_mm_key_presses, s_mm_key_long;
@@ -234,7 +256,7 @@ static int mic_mute_set(int how, const char *src)
     int muted = s_mm.muted;
     taskEXIT_CRITICAL(&s_mm_mux);
     if (changed) {
-        gpio_set_level(MM_LED_PIN, muted ? 1 : 0);
+        if (MM_LED_PIN >= 0) gpio_set_level((gpio_num_t)MM_LED_PIN, muted ? 1 : 0);
         ESP_LOGI(TAG_AUDIO, "MIC MUTE %s src=%s sco=%d", mm_state_name(muted), src, s_sco_active ? 1 : 0);
     }
     return changed;
@@ -245,7 +267,7 @@ static void mic_key_task(void *arg)
     TickType_t last = xTaskGetTickCount();
     for (;;) {
         vTaskDelayUntil(&last, pdMS_TO_TICKS(MM_POLL_MS));
-        int pressed = gpio_get_level(MM_KEY_PIN) == 0;
+        int pressed = mm_key_now();
         int r = mm_key_poll(&s_mm, pressed, (uint32_t)(esp_timer_get_time() / 1000));
         if (r == MM_KEY_TOGGLE) {
             s_mm_key_presses++;
@@ -260,15 +282,18 @@ static void mic_key_task(void *arg)
 static void mic_mute_init(void)
 {
     mm_init(&s_mm);
-    gpio_config_t key = {.pin_bit_mask = 1ULL << MM_KEY_PIN, .mode = GPIO_MODE_INPUT,
+    if (MM_KEY_PIN < 0) {
+        ESP_LOGI(TAG_AUDIO, "MIC MUTE off src=boot key=none led=none");
+        return;
+    }
+    gpio_config_t key = {.pin_bit_mask = MM_KEY_PIN >= 0 ? 1ULL << (MM_KEY_PIN & 63) : 0, .mode = GPIO_MODE_INPUT,
                          .pull_up_en = GPIO_PULLUP_DISABLE, .pull_down_en = GPIO_PULLDOWN_DISABLE,
                          .intr_type = GPIO_INTR_DISABLE};
     gpio_config(&key);
-    gpio_reset_pin(MM_LED_PIN);
-    gpio_set_direction(MM_LED_PIN, GPIO_MODE_OUTPUT);
-    gpio_set_level(MM_LED_PIN, 0);
-    ESP_LOGI(TAG_AUDIO, "MIC MUTE off src=boot key=GPIO%d(%d) led=GPIO%d", MM_KEY_PIN, gpio_get_level(MM_KEY_PIN),
-             MM_LED_PIN);
+    gpio_reset_pin((gpio_num_t)MM_LED_PIN);
+    gpio_set_direction((gpio_num_t)MM_LED_PIN, GPIO_MODE_OUTPUT);
+    gpio_set_level((gpio_num_t)MM_LED_PIN, 0);
+    ESP_LOGI(TAG_AUDIO, "MIC MUTE off src=boot key=GPIO%d(%d) led=GPIO%d", MM_KEY_PIN, mm_key_now(), MM_LED_PIN);
 }
 static SemaphoreHandle_t s_hfm_mutex;
 static TaskHandle_t      s_recon_task;
@@ -467,6 +492,7 @@ static void hf_reconnect_task(void *arg)
 // ES8388 raw I2C access
 // ---------------------------------------------------------------------------
 
+#if !BOARD_U1
 static esp_err_t es8388_write_reg_raw(uint8_t reg, uint8_t val)
 {
     uint8_t buf[2] = {reg, val};
@@ -476,6 +502,26 @@ static esp_err_t es8388_write_reg_raw(uint8_t reg, uint8_t val)
 static esp_err_t es8388_read_reg_raw(uint8_t reg, uint8_t *val)
 {
     return i2c_master_transmit_receive(s_es8388_i2c, &reg, 1, val, 1, 100);
+}
+#endif
+
+// Audio data of the board: 16-bit stereo frames both ways (goal 113 and before: the ES8388 of the LyraT).
+static bool aud_write(const int16_t *stereo, size_t frames)
+{
+#if BOARD_U1
+    return u1_audio_write(stereo, frames);
+#else
+    return esp_codec_dev_write(s_codec_dev, (void *)stereo, (int)(frames * 2 * sizeof(int16_t))) == ESP_CODEC_DEV_OK;
+#endif
+}
+
+static bool aud_read(int16_t *stereo, size_t frames)
+{
+#if BOARD_U1
+    return u1_audio_read(stereo, frames);
+#else
+    return esp_codec_dev_read(s_codec_dev, stereo, (int)(frames * 2 * sizeof(int16_t))) == ESP_CODEC_DEV_OK;
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -1124,7 +1170,7 @@ static void i2s_tx_task(void *arg)
 #ifdef BENCH_NS_INJECT
         if (!voice_ns_inject_get())     // the bus belongs to the known signal then
 #endif
-        esp_codec_dev_write(s_codec_dev, stereo_buf, (int)(n * 2 * sizeof(int16_t)));
+        aud_write(stereo_buf, n);
 
         if (++frame_cnt % 50 == 0) {
             ESP_LOGI(TAG_AUDIO, "TX  frame=%"PRIu32" peak=%d gain=%d lim=%d agc=%d agc_db=%.1f",
@@ -1179,8 +1225,7 @@ static void mic_rx_task(void *arg)
     ESP_LOGI(TAG, "mic_rx_task started (core %d)", xPortGetCoreID());
 
     for (;;) {
-        int rc = esp_codec_dev_read(s_codec_dev, stereo_buf, (int)FRAME_BYTES_STEREO);
-        if (rc != ESP_CODEC_DEV_OK) {
+        if (!aud_read(stereo_buf, SAMPLES_PER_FRAME)) {
             vTaskDelay(pdMS_TO_TICKS(5));
             continue;
         }
@@ -1348,7 +1393,7 @@ after_dsp:
                 stereo_buf[i * 2]     = inj_in[i];
                 stereo_buf[i * 2 + 1] = mono_buf[i];
             }
-            esp_codec_dev_write(s_codec_dev, stereo_buf, (int)FRAME_BYTES_STEREO);
+            aud_write(stereo_buf, SAMPLES_PER_FRAME);
         }
 #endif
 
@@ -1369,10 +1414,15 @@ after_dsp:
         }
 
         if (++frame_cnt % 50 == 0) {
-            ESP_LOGI(TAG_AUDIO, "MIC f=%"PRIu32" pk=%d [1:hpf=%d 2:mg=%d 3:notch=%d 4:w=%d 5:gate=%d 6:aec=%d 7:sns=%d]",
+            ESP_LOGI(TAG_AUDIO, "MIC f=%"PRIu32" pk=%d [1:hpf=%d 2:mg=%d 3:notch=%d 4:w=%d 5:gate=%d 6:aec=%d 7:sns=%d]%s",
                      frame_cnt, peak,
                      s_dsp.hpf_on, s_dsp.mic_gain, s_dsp.notch_on,
-                     s_dsp.wiener_on, s_dsp.gate_on, s_dsp.aec_on, s_dsp.sns_on);
+                     s_dsp.wiener_on, s_dsp.gate_on, s_dsp.aec_on, s_dsp.sns_on,
+#if BOARD_U1
+                     u1_audio_mic_slot() ? " slot=R" : " slot=L");
+#else
+                     "");
+#endif
             peak = 0;
         }
     }
@@ -1564,6 +1614,9 @@ static void gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
 
 static esp_err_t audio_init(void)
 {
+#if BOARD_U1
+    return u1_audio_init(SAMPLES_PER_FRAME);
+#else
     esp_err_t ret;
 
     // I2C master bus
@@ -1693,6 +1746,7 @@ static esp_err_t audio_init(void)
 
     ESP_LOGI(TAG, "ES8388 OK — vol=100 gain=30dB PA=GPIO%d", PA_PIN);
     return ESP_OK;
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -1886,7 +1940,7 @@ static void print_status(void)
     CMD_OUT("  call_gain = %d", s_dsp.call_gain);
     CMD_OUT("  agc = %d gain_db=%.1f", s_dsp.agc_on, (double)call_agc_gain_db(&s_agc));
     CMD_OUT("  tone=%d", s_tone_on);
-    CMD_OUT("  mute=%s key_presses=%"PRIu32" key_long=%"PRIu32" key_now=%d", mm_state_name(s_mm.muted), s_mm_key_presses, s_mm_key_long, gpio_get_level(MM_KEY_PIN) == 0);
+    CMD_OUT("  mute=%s key_presses=%"PRIu32" key_long=%"PRIu32" key_now=%d", mm_state_name(s_mm.muted), s_mm_key_presses, s_mm_key_long, mm_key_now());
     {
         vns_stats_t st;
         voice_ns_get_stats(&st);
@@ -2273,17 +2327,25 @@ static void process_cmd(char *line)
         s_dsp.gate_on = v; s_dsp.aec_on = v; s_dsp.limiter_on = v;
         CMD_OUT("ALL DSP = %d", v);
     } else if (strcmp(cmd, "hw") == 0) {
-        // hw N — set ES8388 analog input gain (0-40 dB)
+        // hw N — microphone gain, 0-40 dB: the ES8388's analog PGA, on U1 a digital gain of the MEMS samples
+#if BOARD_U1
+        CMD_OUT("hw_gain = %d dB", u1_audio_set_gain_db(val));
+#else
         if (val >= 0 && val <= 40 && s_codec_dev) {
             esp_codec_dev_set_in_gain(s_codec_dev, (float)val);
         }
         CMD_OUT("hw_gain = %d dB", val >= 0 ? val : -1);
+#endif
     } else if (strcmp(cmd, "vol") == 0) {
-        // vol N — set ES8388 output volume (0-100)
+        // vol N — headphone volume 0-100: the ES8388's output, on U1 a digital scale before the PCM5102A
+#if BOARD_U1
+        CMD_OUT("volume = %d", u1_audio_set_vol(val));
+#else
         if (val >= 0 && val <= 100 && s_codec_dev) {
             esp_codec_dev_set_out_vol(s_codec_dev, val);
         }
         CMD_OUT("volume = %d", val >= 0 ? val : -1);
+#endif
     } else if (strcmp(cmd, "ustat") == 0) {
         ctl_uart_print_stats();
     } else if (strcmp(cmd, "ubaud") == 0) {
@@ -2756,7 +2818,7 @@ void app_main(void)
     xTaskCreatePinnedToCore(i2s_tx_task,       "i2s_tx",    4096, NULL, 15, NULL, 1);
     xTaskCreatePinnedToCore(mic_rx_task,        "mic_rx",    8192, NULL, 14, NULL, 1);
     xTaskCreatePinnedToCore(console_task,       "console",   4096, NULL,  5, NULL, 1);
-    xTaskCreatePinnedToCore(mic_key_task,       "mic_key",   2560, NULL,  3, NULL, 1);
+    if (MM_KEY_PIN >= 0) xTaskCreatePinnedToCore(mic_key_task, "mic_key", 2560, NULL, 3, NULL, 1);
 #ifndef BENCH_NO_CTL_UART  // goal 057 #004: measures the link without this task
     // 5 KB: it also drains the log ring and answers "ota" (goal 090); nothing of it is audio.
     xTaskCreatePinnedToCore(ctl_uart_task,      "ctl_uart",  5120, NULL,  4, NULL, 1);

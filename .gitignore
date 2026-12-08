@@ -23,6 +23,13 @@ CMakeCache.txt
 build/
 sdkconfig
 sdkconfig.old
+# variant D step 1 builds (lyrat_resend/docs/U1_STEP1.md)
+build_u1/
+build_d/
+sdkconfig.u1
+sdkconfig.u1.old
+sdkconfig.d
+sdkconfig.d.old
 
 # Python
 __pycache__/

@@ -1,6 +1,15 @@
-idf_component_register(SRCS "voice_ns.c" "main.c" "aec.c" "spectral_ns.c" "msbc_codec.c" "plc.c" "link_power.c" "voice_ns.c"
+# Board (variant D step 1, lyrat_resend/docs/U1_STEP1.md): idf.py -B build_u1 -D SDKCONFIG=sdkconfig.u1 -D LYRAT_BOARD=u1
+# builds the same headset firmware for U1 (MEMS microphone, PCM5102A, pins of platform/.../plat_pins.h).
+set(board_srcs "")
+set(board_incs "")
+if(DEFINED LYRAT_BOARD AND LYRAT_BOARD STREQUAL "u1")
+    set(board_srcs "u1_audio.c" "u1_pcm.c")
+    set(board_incs "../../platform/components/plat_core/include")
+endif()
+idf_component_register(SRCS ${board_srcs} "voice_ns.c" "main.c" "aec.c" "spectral_ns.c" "msbc_codec.c" "plc.c" "link_power.c" "voice_ns.c"
                          "ota_link.c" "ota_sha256.c" "dbg_log.c" "lyrat_ota.c" "lyrat_dbglog.c" "upd_mode.c" "esco_ctl.c" "hf_mode.c" "mic_mute.c" "call_agc.c"
                     INCLUDE_DIRS "."
+                    PRIV_INCLUDE_DIRS ${board_incs}
                     REQUIRES
                         nvs_flash
                         bt
@@ -25,4 +34,7 @@ target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=BTM_EScoConnRsp" "-
 # default build starts in the phone mode. fw.py --variant pc does the same through bench_variant.h.
 if(DEFINED LYRAT_DEFAULT_MODE AND LYRAT_DEFAULT_MODE STREQUAL "pc")
     target_compile_definitions(${COMPONENT_LIB} PRIVATE BENCH_DEFAULT_MODE_PC=1)
+endif()
+if(DEFINED LYRAT_BOARD AND LYRAT_BOARD STREQUAL "u1")
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE BOARD_U1=1)
 endif()

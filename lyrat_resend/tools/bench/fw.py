@@ -6,6 +6,9 @@
   fw.py flash --image FILE [--board lyrat|s3]           a ready image over the network, no build
   fw.py erase-bonds                                      the LyraT forgets its bonds and peer list, then restarts
   ... --usb [--port COM15] [--retries N]                 the same over USB as before: idf.py flash, esptool erase_region
+  ... --hw d                                             variant D step 1 (docs/U1_STEP1.md): the headset firmware for U1
+                                                         (MEMS microphone, PCM5102A) in build_u1, the S3 with 32-bit bus
+                                                         slots in build_d; the LyraT builds are not touched
 
 Over the network: flash runs `ota.py lyrat|s3 build/<image>`, result and exit code are those of ota.py (0 done, 1 refused
 or failed, 2 S3 not found, 3 rolled back, 4 timeout, 5 the LyraT's updater found no Wi-Fi). The LyraT (goal 096) goes
@@ -112,6 +115,8 @@ PORT_ERRORS = ("could not open port", "serial port", "Failed to connect", "Write
 # Variants that need a Kconfig option off; the option goes back on as soon as they are not asked for.
 KCONFIG_OFF = {"no_wbs": "CONFIG_BT_HFP_WBS_ENABLE"}
 SDKCONFIG = FW_DIR / "sdkconfig"
+LYRAT_BUILD = FW_DIR / "build"
+LYRAT_IDF_ARGS = ""
 FLASH_IMAGES = 3   # bootloader, partition table, app (the S3)
 LYRAT_USB_IMAGES = 5    # bootloader, partition table, otadata, updater, headset firmware (goal 096)
 UPDATER_DIR = FW_DIR / "updater"
@@ -131,7 +136,7 @@ def idf(args: str, log_name: str, timeout: float = 900.0):
 def set_kconfig(names) -> None:
     """Switch the options of KCONFIG_OFF in sdkconfig; the build notices the change and reconfigures."""
     if not SDKCONFIG.exists():      # generated and ignored by git: sdkconfig.defaults is the source
-        res = idf("idf.py -C '%s' reconfigure" % FW_DIR, "reconfigure")
+        res = idf("idf.py -C '%s' %s reconfigure" % (FW_DIR, LYRAT_IDF_ARGS), "reconfigure")
         if res.returncode != 0:
             raise SystemExit((res.stdout + res.stderr)[-3000:])
     text = original = SDKCONFIG.read_text(encoding="utf-8")
@@ -160,8 +165,11 @@ def set_variant(variant: str) -> None:
 
 
 def build(variant: str) -> int:
-    set_variant(variant)
-    res = idf("idf.py -C '%s' build" % FW_DIR, "build-" + variant.replace("+", "_"))
+    # U1 (--hw d) builds with the header as it is unless a variant is asked for: rewriting it would take the LyraT's
+    # mac_b1 away from its next build (the phone's pairing) and rebuild its main.c for nothing.
+    if not (os.environ.get("BENCH_HW") == "d" and variant == "base"):
+        set_variant(variant)
+    res = idf("idf.py -C '%s' %s build" % (FW_DIR, LYRAT_IDF_ARGS), "build-" + variant.replace("+", "_"))
     if res.returncode != 0:
         print((res.stdout + res.stderr)[-3000:])
     print("build variant=%s rc=%d" % (variant, res.returncode), flush=True)
@@ -192,7 +200,7 @@ def lyrat_usb_command(port: str) -> str:
     off = app_offsets()
     if "factory" not in off or "ota_0" not in off:
         raise SystemExit("partitions_ota.csv: factory and ota_0 needed")
-    b, u = FW_DIR / "build", UPDATER_DIR / "build"
+    b, u = LYRAT_BUILD, UPDATER_DIR / "build"
     files = [(0x1000, b / "bootloader" / "bootloader.bin"), (0x8000, b / "partition_table" / "partition-table.bin"),
              (0xF000, b / "ota_data_initial.bin"), (off["factory"], u / "lyrat_updater.bin"),
              (off["ota_0"], b / "lyrat_resend.bin")]
@@ -232,6 +240,19 @@ def nvs_region():
 
 IMAGES = {"lyrat": FW_DIR / "build" / "lyrat_resend.bin",
           "s3": FW_DIR.parent / "s3_eth_bridge" / "build" / "s3_eth_bridge.bin"}
+
+
+def apply_hw(hw: str) -> None:
+    """Point the builds at the hardware: "lyrat" (the bench as before) or "d" (U1 + U3 of variant D, step 1)."""
+    global SDKCONFIG, LYRAT_BUILD, LYRAT_IDF_ARGS
+    os.environ["BENCH_HW"] = hw
+    if hw == "d":
+        SDKCONFIG, LYRAT_BUILD = FW_DIR / "sdkconfig.u1", FW_DIR / "build_u1"
+        LYRAT_IDF_ARGS = "-B '%s' -D SDKCONFIG='%s' -D LYRAT_BOARD=u1" % (LYRAT_BUILD, SDKCONFIG)
+        IMAGES["lyrat"] = LYRAT_BUILD / "lyrat_resend.bin"
+        IMAGES["s3"] = FW_DIR.parent / "s3_eth_bridge" / "build_d" / "s3_eth_bridge.bin"
+
+
 UNPAIR_REPLY = re.compile(r"unpair removed=(-?\d+) bonds_before=(\d+)")
 BACK_TIMEOUT_S = 30.0
 
@@ -324,6 +345,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("action", choices=["build", "flash", "erase-bonds"])
     ap.add_argument("--variant", default="base")
+    ap.add_argument("--hw", choices=["lyrat", "d"], default=os.environ.get("BENCH_HW", "lyrat"),
+                    help="lyrat: the LyraT bench; d: U1 and U3 of variant D, step 1 (docs/U1_STEP1.md)")
     ap.add_argument("--board", choices=["lyrat", "s3", "both"], default="lyrat")
     ap.add_argument("--usb", action="store_true", help="over USB as before goal 093 (idf.py flash, esptool)")
     ap.add_argument("--port", default=None, help="LyraT USB port (implies --usb); default BENCH_PORT or COM15")
@@ -332,6 +355,7 @@ def main():
     ap.add_argument("--via", choices=["auto", "wifi", "uart"], default="auto",
                     help="LyraT over the network: its updater over Wi-Fi, the S3's UART relay, or Wi-Fi then UART")
     args = ap.parse_args()
+    apply_hw(args.hw)
     usb = args.usb or bool(args.port) or os.environ.get("BENCH_USB") == "1"
     port = args.port or DEFAULT_PORT
     boards = ["s3", "lyrat"] if args.board == "both" else [args.board]

@@ -1,0 +1,93 @@
+// Audio of the U1 board, see u1_audio.h. Pins: platform/components/plat_core/include/plat_pins.h (wires of goal 508).
+#include "u1_audio.h"
+
+#include <stdlib.h>
+
+#include "driver/i2s_std.h"
+#include "esp_log.h"
+#include "plat_pins.h"
+#include "u1_pcm.h"
+
+static const char *TAG = "U1AUD";
+
+#define U1_SAMPLE_RATE  16000
+#define U1_MAX_FRAMES   480
+
+static i2s_chan_handle_t s_tx, s_rx;
+static volatile int32_t s_gain_q8, s_vol_q15;
+static volatile int s_gain_db = U1_MIC_GAIN_DB_DEFAULT, s_vol = U1_VOL_DEFAULT, s_slot;
+static int32_t s_rx_words[U1_MAX_FRAMES * 2], s_tx_words[U1_MAX_FRAMES * 2];
+
+esp_err_t u1_audio_init(int frames_per_dma)
+{
+    i2s_chan_config_t chan = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+    chan.dma_desc_num = 8;
+    chan.dma_frame_num = frames_per_dma;
+    chan.auto_clear = true;            // a late writer gives the DAC silence, not old sound in a loop
+    esp_err_t err = i2s_new_channel(&chan, &s_tx, &s_rx);
+    if (err != ESP_OK) return err;
+
+    // 64 BCLK per frame (two 32-bit slots): the PCM5102A without SCK runs its PLL from BCLK only at 64 fs at 16 kHz,
+    // and the MEMS microphone needs 64 SCK per WS anyway.
+    i2s_std_config_t cfg = {
+        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(U1_SAMPLE_RATE),
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO),
+        .gpio_cfg = {
+            .mclk = I2S_GPIO_UNUSED,
+            .bclk = U1_PIN_I2S0_BCK,
+            .ws = U1_PIN_I2S0_WS,
+            .dout = U1_PIN_I2S0_DOUT,
+            .din = U1_PIN_I2S0_DIN,
+        },
+    };
+    if ((err = i2s_channel_init_std_mode(s_tx, &cfg)) != ESP_OK) return err;
+    if ((err = i2s_channel_init_std_mode(s_rx, &cfg)) != ESP_OK) return err;
+    if ((err = i2s_channel_enable(s_tx)) != ESP_OK) return err;
+    if ((err = i2s_channel_enable(s_rx)) != ESP_OK) return err;
+    u1_audio_set_gain_db(s_gain_db);
+    u1_audio_set_vol(s_vol);
+    ESP_LOGI(TAG, "I2S0 master %d Hz 2x32 bit: BCLK %d WS %d DOUT(DL) %d DIN(UL) %d, mic gain %d dB, vol %d",
+             U1_SAMPLE_RATE, U1_PIN_I2S0_BCK, U1_PIN_I2S0_WS, U1_PIN_I2S0_DOUT, U1_PIN_I2S0_DIN, s_gain_db, s_vol);
+    return ESP_OK;
+}
+
+bool u1_audio_read(int16_t *stereo, size_t frames)
+{
+    if (!s_rx || frames > U1_MAX_FRAMES) return false;
+    size_t got = 0;
+    if (i2s_channel_read(s_rx, s_rx_words, frames * 2 * sizeof(int32_t), &got, 1000) != ESP_OK ||
+        got != frames * 2 * sizeof(int32_t)) {
+        return false;
+    }
+    s_slot = u1_pcm_from_mic(s_rx_words, stereo, frames, s_gain_q8);
+    return true;
+}
+
+bool u1_audio_write(const int16_t *stereo, size_t frames)
+{
+    if (!s_tx || frames > U1_MAX_FRAMES) return false;
+    u1_pcm_to_dac(stereo, s_tx_words, frames, s_vol_q15);
+    size_t done = 0;
+    return i2s_channel_write(s_tx, s_tx_words, frames * 2 * sizeof(int32_t), &done, 1000) == ESP_OK &&
+           done == frames * 2 * sizeof(int32_t);
+}
+
+int u1_audio_set_gain_db(int db)
+{
+    if (db >= 0 && db <= 40) {
+        s_gain_db = db;
+        s_gain_q8 = u1_pcm_gain_q8(db);
+    }
+    return s_gain_db;
+}
+
+int u1_audio_set_vol(int percent)
+{
+    if (percent >= 0 && percent <= 100) {
+        s_vol = percent;
+        s_vol_q15 = u1_pcm_vol_q15(percent);
+    }
+    return s_vol;
+}
+
+int u1_audio_mic_slot(void) { return s_slot; }
