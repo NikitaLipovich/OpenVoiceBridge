@@ -1083,13 +1083,15 @@ static void tone_fill(int16_t *out, size_t n, bool restart, int mode)
 
 // ---------------------------------------------------------------------------
 // tap test (u1-audio-fix 001): a call without a call. With SCO idle, every 7.5 ms one frame of a speech-like synthetic
-// signal goes to the headphones (the call line the S3 hears) and one frame of the microphone is coded to mSBC and
+// signal goes to the call line the S3 hears, at about -70 dBFS and past the AGC and the call gain: the headphones are
+// the DAC of that line, and the first version (-30 dBFS lifted by the AGC) was a loud noise in the owner's ears
+// (incident 002 of goal 001). One frame of the microphone is coded to mSBC and
 // copied to senttap, as the SCO path does: the streams to the PC carry the load of a call while nobody calls (R1).
 // It stops by itself after its time, at "tap test off" and as soon as a real SCO channel opens.
 // ---------------------------------------------------------------------------
 
 #define TT_FRAME_US       7500
-#define TT_LEVEL          1000.0f    // about -30 dBFS: audible in the headphones, not loud
+#define TT_LEVEL          4.0f       // peaks of about 16 (-66 dBFS), RMS near -75 dBFS: not zero on the bus, hardly heard
 static volatile int64_t s_tt_until_us;         // 0: off
 static volatile uint32_t s_tt_frames, s_tt_mic_short;
 
@@ -1200,6 +1202,11 @@ static void i2s_tx_task(void *arg)
         if (s_agc_reset_req) {
             s_agc_reset_req = 0;
             call_agc_init(&s_agc, (float)gain);
+        }
+        if (s_tt_until_us && !s_sco_active) {
+            gain = 1;               // tap test: its quiet signal as it is, the AGC would lift it to speech level
+            use_agc = 0;
+            use_limiter = 0;
         }
         if (use_agc) call_agc_process(&s_agc, mono_buf, mono_buf, (int)n);
 
@@ -2159,7 +2166,7 @@ static void print_help(void)
     CMD_OUT("  esco [0|PKT LAT RTX] — eSCO answer to the phone from the next link, 0 as the stack; read the settled one");
     CMD_OUT("  cpu    — load of every task since the last call");
     CMD_OUT("  ustat  — counters of the control UART to the S3");
-    CMD_OUT("  tap test [S]|off — without SCO: synthetic call to the headphones and mic frames to senttap, S s (300)");
+    CMD_OUT("  tap test [S]|off — without SCO: quiet synthetic call line (-66 dBFS, no AGC) and mic frames to senttap, S s (300)");
     CMD_OUT("  senttap on [S]|off — copy of the mSBC frames to the phone up that UART to the PC (UDP 5009), S s (600)");
     CMD_OUT("  ubaud N — baud rate of that UART, for the line check");
     CMD_OUT("  ugarb N — N bytes of noise onto that UART, for the test of the S3's parser");
