@@ -21,6 +21,7 @@
 #include "esp_cpu.h"
 #include "esp_cpu_utils.h"
 #include "esp_debug_helpers.h"
+#include "esp_err.h"
 #include "esp_log.h"
 #include "esp_memory_utils.h"
 #include "esp_private/panic_internal.h"
@@ -86,6 +87,7 @@ RTC_NOINIT_ATTR rtc_keep_t s_panic_keep;    // not static: panic_report.py rtc-c
 static DRAM_ATTR volatile uint32_t s_stage;
 static DRAM_ATTR uint8_t s_elf[8];
 static DRAM_ATTR uint32_t s_boot_no;
+static DRAM_ATTR char s_check_why[WHY_CHARS];     // the failed ESP_ERROR_CHECK, set just before its abort()
 
 static const char *TAG = "panic";
 static const char *const s_stage_names[PANIC_STAGE_COUNT] = {
@@ -174,7 +176,8 @@ static IRAM_ATTR void panic_rec_save(const panic_info_t *info)
     TaskHandle_t task = xTaskGetCurrentTaskHandleForCore(info->core);
     copy_text(s_panic_rec.task, TASK_CHARS, task ? pcTaskGetName(task) : "-");
     rec_seal();
-    copy_text(s_panic_rec.why, WHY_CHARS, g_panic_abort ? g_panic_abort_details : info->reason);
+    copy_text(s_panic_rec.why, WHY_CHARS, g_panic_abort ? (s_check_why[0] ? s_check_why : g_panic_abort_details)
+                                                        : info->reason);
     rec_seal();
     if (!s_boot_no) {
         // Before app_main (panic_rec_boot did not run): the ELF SHA from the app description in flash.
@@ -182,6 +185,20 @@ static IRAM_ATTR void panic_rec_save(const panic_info_t *info)
         for (int i = 0; i < 8; i++) s_panic_rec.elf[i] = desc->app_elf_sha256[i];
         rec_seal();
     }
+}
+
+// ESP_ERROR_CHECK prints its code and place only on UART0: keep them for the record (-Wl,--wrap=_esp_error_check_failed).
+extern void __real__esp_error_check_failed(esp_err_t rc, const char *file, int line, const char *function,
+                                           const char *expression) __attribute__((noreturn));
+void __wrap__esp_error_check_failed(esp_err_t rc, const char *file, int line, const char *function,
+                                    const char *expression) __attribute__((noreturn));
+void __wrap__esp_error_check_failed(esp_err_t rc, const char *file, int line, const char *function,
+                                    const char *expression)
+{
+    const char *base = file ? strrchr(file, '/') : NULL;
+    snprintf(s_check_why, sizeof(s_check_why), "ESP_ERROR_CHECK 0x%x %s %s:%d %s", (unsigned)rc, esp_err_to_name(rc),
+             base ? base + 1 : (file ? file : "?"), line, expression ? expression : "?");
+    __real__esp_error_check_failed(rc, file, line, function, expression);
 }
 
 extern void __real_esp_panic_handler(panic_info_t *info);

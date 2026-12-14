@@ -31,7 +31,7 @@ set_source_files_properties(msbc_codec.c PROPERTIES INCLUDE_DIRECTORIES
 target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=BTM_EScoConnRsp" "-Wl,--wrap=btm_sco_connected"
                       "-Wl,--wrap=btm_esco_proc_conn_chg")
 # Goal u1-panic/001: the panic handler saves a record in RTC slow memory before its print and restart (panic_rec.c).
-target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_panic_handler")
+target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_panic_handler" "-Wl,--wrap=_esp_error_check_failed")
 # Goal 102: the build "pc" starts in the PC mode while NVS holds no mode (idf.py -D LYRAT_DEFAULT_MODE=pc); the
 # default build starts in the phone mode. fw.py --variant pc does the same through bench_variant.h.
 if(DEFINED LYRAT_DEFAULT_MODE AND LYRAT_DEFAULT_MODE STREQUAL "pc")
