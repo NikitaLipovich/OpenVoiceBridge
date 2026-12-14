@@ -68,13 +68,14 @@ def load_calib(path):
 class Board:
     """The "p" commands over a channel with command(text, seq=None) -> {"status", "text", "seq", ...} (s3_uart.Channel)."""
 
-    def __init__(self, ch, repeats=2):
+    def __init__(self, ch, repeats=3):
         self.ch = ch
         self.repeats = repeats
 
     def say(self, text):
         """-> (ok, text). A lost answer is asked again with the same seq: the board answers from its copy and does not
-        run the command twice (docs/S3_UART.md)."""
+        run the command twice (docs/S3_UART.md). One round of s3_uart is 8 tries in 2 s; during a call the path to the
+        board stalled up to 5 s (goal u1-audio-fix/002 #001), so 1 + 3 rounds wait up to 8 s."""
         r = self.ch.command(text)
         for _ in range(self.repeats):
             if r["status"] is not None:

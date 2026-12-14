@@ -267,12 +267,12 @@ class HpTune(unittest.TestCase):
         self.assertEqual(self.run_main(["set", "nope", "1"])[0], 1)
 
     def test_lost_answer_asked_again_with_the_same_seq(self):
-        ch = FakeChannel(lose={1, 2})
+        ch = FakeChannel(lose={1, 2, 3})
         rc, lines = self.run_main(["set", "agc", "off"], ch)
         self.assertEqual(rc, 0)
-        self.assertEqual(ch.runs, ["p set agc off"])  # three attempts, run once
+        self.assertEqual(ch.runs, ["p set agc off"])  # four rounds, run once
         self.assertEqual(lib().host_applied(2), 0.0)
-        ch = FakeChannel(lose={1, 2, 3})
+        ch = FakeChannel(lose={1, 2, 3, 4})
         rc, lines = self.run_main(["get", "agc"], ch)
         self.assertEqual((rc, lines), (1, ["no answer"]))
 
