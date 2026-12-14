@@ -63,6 +63,7 @@
 #include "driver/uart.h"
 #include "ctl_frame.h"
 #include "lyrat_link.h"
+#include "panic_rec.h"
 #include "esp_attr.h"
 #include "esp_heap_caps.h"
 
@@ -2040,6 +2041,7 @@ static void print_help(void)
     CMD_OUT("  ugarb N — N bytes of noise onto that UART, for the test of the S3's parser");
     CMD_OUT("  ota    — running image, its state, the receiver of new firmware");
     CMD_OUT("  ulog   — the log ring for the PC: listener, level, lines dropped");
+    CMD_OUT("  panic  — record of the last panic (panic ack | panic clear), docs/PANIC.md");
     CMD_OUT("  bpow [N] — BR/EDR transmit power: no N reads, 0..7 fixes one level (0 -12 dBm, 7 +9 dBm), 8 build default");
     CMD_OUT("  bod    — supply watch: dips under about 2.80 V since start, no reset");
     CMD_OUT("  reboot [1] — restart in 1 s; refused during SCO unless 1");
@@ -2174,6 +2176,31 @@ static void cmd_esco(const char *line)
         return;
     }
     esco_print();
+}
+
+// Goal u1-panic/001 (docs/PANIC.md): "panic" prints the record kept from the last panic, "panic ack" marks it
+// delivered (ends the wait at the start), "panic clear" erases it.
+static volatile bool s_panic_acked;
+static void panic_cmd(const char *line)
+{
+    char sub[8] = {0};
+    sscanf(line, "%*s %7s", sub);
+    if (strcmp(sub, "clear") == 0) {
+        panic_rec_clear();
+        CMD_OUT("panic cleared boots=%" PRIu32, panic_rec_boots());
+    } else if (strcmp(sub, "ack") == 0) {
+        panic_rec_mark_reported();
+        s_panic_acked = true;
+        CMD_OUT("panic acked valid=%d", panic_rec_valid());
+    } else if (sub[0]) {
+        s_cmd_unknown = true;
+        CMD_OUT("panic: '%s'? panic | panic ack | panic clear", sub);
+    } else {
+        char lines[PANIC_REC_LINES][PANIC_REC_LINE_MAX];
+        int n = panic_rec_format(lines);
+        if (!n) CMD_OUT("PANIC_REC none boots=%" PRIu32, panic_rec_boots());
+        for (int i = 0; i < n; i++) CMD_OUT("%s", lines[i]);
+    }
 }
 
 static void process_cmd(char *line)
@@ -2354,6 +2381,8 @@ static void process_cmd(char *line)
         CMD_OUT("ugarb = %d", ctl_uart_garbage(val));
     } else if (strcmp(cmd, "upd") == 0) {
         cmd_upd(line);
+    } else if (strcmp(cmd, "panic") == 0) {
+        panic_cmd(line);
     } else if (strcmp(cmd, "ota") == 0) {
         char text[300];
         lyrat_ota_status(text, sizeof(text));
@@ -2526,6 +2555,8 @@ static void ctl_send(const uint8_t *frame, size_t bytes)
     if (uart_write_bytes(CTL_UART, frame, bytes) != (int)bytes) s_ctl_tx_fail++;
 }
 
+static volatile bool s_init_done;      // app_main has started everything
+
 static void ctl_on_command(const ctl_parser_t *p)
 {
     uint16_t seq = ctl_frame_seq(p);
@@ -2542,18 +2573,25 @@ static void ctl_on_command(const ctl_parser_t *p)
     bool valid = len > 0 && len < sizeof(line);
     for (size_t i = 0; valid && i < len; i++) valid = text[i] >= 0x20 && text[i] < 0x7F;
 
+    // Until app_main has started everything only "panic" runs: the other commands reach sound and Bluetooth state
+    // that does not exist yet (the control UART starts early to report a panic, goal u1-panic/001).
+    bool early = !s_init_done && !(len >= 5 && memcmp(text, "panic", 5) == 0);
+
     xSemaphoreTake(s_cmd_mutex, portMAX_DELAY);
     s_cmd_cap = s_cmd_cap_buf;
     s_cmd_cap_len = 1;              // the status byte
     s_cmd_cap_cut = false;
     s_cmd_unknown = false;
-    if (valid) {
+    if (valid && early) {
+        CMD_OUT("init: starting, only panic now");
+        status = CTL_ST_UNKNOWN;
+    } else if (valid) {
         memcpy(line, text, len);
         line[len] = '\0';
         s_ctl_cmds++;
         process_cmd(line);
         status = s_cmd_unknown ? CTL_ST_UNKNOWN : CTL_ST_OK;
-    } else {
+    } else if (!valid) {
         status = CTL_ST_BAD;
     }
     s_cmd_cap[0] = (char)status;
@@ -2585,6 +2623,7 @@ static void ctl_rx_bytes(size_t available)
                 s_ctl_hb_acks++;
                 lyrat_log_on_ack(ctl_frame_payload(&s_ctl_parser), ctl_frame_len(&s_ctl_parser));
             } else if (type == CTL_T_OTA) {
+                if (!s_init_done) continue;     // no receiver before lyrat_ota_init(); the S3 repeats
                 lyrat_ota_request(ctl_frame_payload(&s_ctl_parser), ctl_frame_len(&s_ctl_parser));
             } else {
                 s_ctl_bad_type++;
@@ -2740,6 +2779,55 @@ static const char *reset_reason_name(esp_reset_reason_t r)
     }
 }
 
+// Goal u1-panic/001: every start first lets its log leave before sound and Bluetooth: the next panic may come within a
+// second, and without the console wire this log is all the PC sees. It waits for the first heartbeat ack of the S3
+// (PANIC_ACK_MS: no S3, go on); when the S3 has a listener on the PC, until the ring has left (PANIC_FLUSH_MS). With a
+// record of the last panic not yet reported, the record goes into the log first and the wait is up to PANIC_HOLD_MS
+// (or "panic ack"); the record is then marked reported.
+// The state of the log is read from its status line: lyrat_dbglog.c is shared with the updater and stays as it is.
+#define PANIC_HOLD_MS     12000
+#define PANIC_FLUSH_MS    4000
+#define PANIC_ACK_MS      1500
+static bool panic_log_on(void)
+{
+    char text[160];
+    lyrat_log_status(text, sizeof(text));
+    return strncmp(text, "log on=1 ", 9) == 0;
+}
+
+static bool panic_log_flushed(void)
+{
+    char text[160];
+    lyrat_log_status(text, sizeof(text));
+    return strncmp(text, "log on=1 ", 9) == 0 && strstr(text, " pending=0 ") != NULL;
+}
+
+static void panic_report_hold(bool have_record)
+{
+    if (have_record) panic_rec_log();
+    int64_t t0 = esp_timer_get_time();
+    int64_t hold_us = (have_record ? PANIC_HOLD_MS : PANIC_FLUSH_MS) * 1000LL;
+    bool flushed = false;
+    while (!s_panic_acked && esp_timer_get_time() - t0 < hold_us) {
+        int64_t waited_ms = (esp_timer_get_time() - t0) / 1000;
+        if (!have_record && lyrat_s3_acks() == 0 && waited_ms > PANIC_ACK_MS) break;     // no S3
+        if (!have_record && lyrat_s3_acks() > 0 && !panic_log_on() && waited_ms > 200) break;  // no listener
+        if (panic_log_flushed()) {
+            flushed = true;
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    if (flushed) {
+        lyrat_ctl_wait_tx();
+        vTaskDelay(pdMS_TO_TICKS(have_record ? 300 : 50));
+    }
+    if (have_record && (flushed || s_panic_acked)) panic_rec_mark_reported();
+    ESP_LOGW(TAG, "boot log %s, panic record %s, after %d ms (s3 acks %" PRIu32 ")", flushed ? "sent" : "not sent",
+             !have_record ? "none" : s_panic_acked ? "acked" : flushed ? "sent" : "kept",
+             (int)((esp_timer_get_time() - t0) / 1000), lyrat_s3_acks());
+}
+
 void app_main(void)
 {
 #ifdef BENCH_MAC_PATCH
@@ -2759,13 +2847,28 @@ void app_main(void)
     };
     brownout_hal_config(&bod);
 #endif
-    bod_watch_init();
+    panic_rec_boot();                          // goal u1-panic/001: count the start, check the record of a panic
     lyrat_log_init((uint16_t)esp_random());    // from here every log line also waits in the ring for the PC
     esp_reset_reason_t reset_reason = esp_reset_reason();
-    ESP_LOGI(TAG, "BOOT reset_reason=%s code=%d", reset_reason_name(reset_reason), (int)reset_reason);
+    ESP_LOGI(TAG, "BOOT reset_reason=%s code=%d boots=%" PRIu32 " panic_rec=%d", reset_reason_name(reset_reason),
+             (int)reset_reason, panic_rec_boots(), panic_rec_valid() + panic_rec_pending());
+
+    // Goal u1-panic/001: the control UART first of all, so a record of the last panic (and the log of this start up to
+    // a new one) reaches the PC through the S3; until s_init_done it runs only "panic".
+    s_cmd_mutex = xSemaphoreCreateMutex();
+    configASSERT(s_cmd_mutex);
+    panic_rec_stage(PANIC_STAGE_CTL);
+#ifndef BENCH_NO_CTL_UART  // goal 057 #004: measures the link without this task
+    // 5 KB: it also drains the log ring and answers "ota" (goal 090); nothing of it is audio.
+    xTaskCreatePinnedToCore(ctl_uart_task,      "ctl_uart",  5120, NULL,  4, NULL, 1);
+#endif
+    panic_rec_stage(PANIC_STAGE_REPORT);
+    panic_report_hold(panic_rec_pending());
+    bod_watch_init();
     ESP_LOGI(TAG, "=== LyraT Phone Stream — All Phases ===");
 
     // NVS
+    panic_rec_stage(PANIC_STAGE_NVS);
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES ||
         ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -2780,8 +2883,7 @@ void app_main(void)
 
     ESP_LOGI(TAG, "Free heap: %"PRIu32" bytes", esp_get_free_heap_size());
 
-    s_cmd_mutex = xSemaphoreCreateMutex();
-    configASSERT(s_cmd_mutex);
+    panic_rec_stage(PANIC_STAGE_DSP);
 
     // Ring buffers — BT path
     s_rb_call_rx = xRingbufferCreate(FRAME_BYTES_MONO * RINGBUF_FRAMES,
@@ -2800,17 +2902,21 @@ void app_main(void)
     voice_ns_init();
 
     // Audio: I2C + I2S + ES8388
+    panic_rec_stage(PANIC_STAGE_AUDIO);
     ESP_ERROR_CHECK(audio_init());
     mic_mute_init();
 
     // Bluetooth
+    panic_rec_stage(PANIC_STAGE_BT);
 #ifdef BENCH_NO_BT
     ESP_LOGW(TAG, "BENCH: Bluetooth disabled");
 #else
     ESP_ERROR_CHECK(bt_init());
     s_bt_ready = true;
 #endif
+    panic_rec_stage(PANIC_STAGE_OTA);
     lyrat_ota_init();
+    panic_rec_stage(PANIC_STAGE_TASKS);
 
     // Tasks on Core 1 (Core 0 = BT stack)
     call_agc_init(&s_agc, (float)s_dsp.call_gain);    // goal 113: readable by "agc ?" before the first frame
@@ -2819,10 +2925,8 @@ void app_main(void)
     xTaskCreatePinnedToCore(mic_rx_task,        "mic_rx",    8192, NULL, 14, NULL, 1);
     xTaskCreatePinnedToCore(console_task,       "console",   4096, NULL,  5, NULL, 1);
     if (MM_KEY_PIN >= 0) xTaskCreatePinnedToCore(mic_key_task, "mic_key", 2560, NULL, 3, NULL, 1);
-#ifndef BENCH_NO_CTL_UART  // goal 057 #004: measures the link without this task
-    // 5 KB: it also drains the log ring and answers "ota" (goal 090); nothing of it is audio.
-    xTaskCreatePinnedToCore(ctl_uart_task,      "ctl_uart",  5120, NULL,  4, NULL, 1);
-#endif
+    s_init_done = true;
+    panic_rec_stage(PANIC_STAGE_RUN);
 
     ESP_LOGI(TAG, "Free heap after init: %"PRIu32" bytes", esp_get_free_heap_size());
     ESP_LOGI(TAG, "Pair Android with '%s', type 'help' in monitor for DSP control",

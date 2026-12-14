@@ -7,7 +7,7 @@ if(DEFINED LYRAT_BOARD AND LYRAT_BOARD STREQUAL "u1")
     set(board_incs "../../platform/components/plat_core/include")
 endif()
 idf_component_register(SRCS ${board_srcs} "voice_ns.c" "main.c" "aec.c" "spectral_ns.c" "msbc_codec.c" "plc.c" "link_power.c" "voice_ns.c"
-                         "ota_link.c" "ota_sha256.c" "dbg_log.c" "lyrat_ota.c" "lyrat_dbglog.c" "upd_mode.c" "esco_ctl.c" "hf_mode.c" "mic_mute.c" "call_agc.c"
+                         "ota_link.c" "ota_sha256.c" "dbg_log.c" "lyrat_ota.c" "lyrat_dbglog.c" "upd_mode.c" "esco_ctl.c" "hf_mode.c" "mic_mute.c" "call_agc.c" "panic_rec.c"
                     INCLUDE_DIRS "."
                     PRIV_INCLUDE_DIRS ${board_incs}
                     REQUIRES
@@ -30,6 +30,8 @@ set_source_files_properties(msbc_codec.c PROPERTIES INCLUDE_DIRECTORIES
 # Goal 100: the eSCO answer of the board and the settled link parameters, without changing ESP-IDF (esco_ctl.c).
 target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=BTM_EScoConnRsp" "-Wl,--wrap=btm_sco_connected"
                       "-Wl,--wrap=btm_esco_proc_conn_chg")
+# Goal u1-panic/001: the panic handler saves a record in RTC slow memory before its print and restart (panic_rec.c).
+target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_panic_handler")
 # Goal 102: the build "pc" starts in the PC mode while NVS holds no mode (idf.py -D LYRAT_DEFAULT_MODE=pc); the
 # default build starts in the phone mode. fw.py --variant pc does the same through bench_variant.h.
 if(DEFINED LYRAT_DEFAULT_MODE AND LYRAT_DEFAULT_MODE STREQUAL "pc")

@@ -1,0 +1,7 @@
+[
+ {"name": "panic_report",
+  "what": "panic_report.py (goal u1-panic/001): PANIC_REC lines vs panic_rec.c, parse, decode, RTC layout check",
+  "cmd": ["python", "-m", "unittest", "-v", "test_panic_report"],
+  "cwd": "lyrat_resend/tools/tests",
+  "timeout": 120}
+]
