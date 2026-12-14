@@ -1,8 +1,8 @@
-"""U1 without PSRAM (goal u1-panic/002).
+"""U1 with and without PSRAM (goal u1-panic/002, plan u1-usb-diag goal 003).
 
-On the bench U1 the first access to the PSRAM breaks flash reads (panic inside esp_psram_impl_enable before app_main),
-so the U1 build runs without PSRAM and must fit in internal RAM. These checks keep the pieces that make it fit and
-the guard that keeps esp-sr from writing through NULL when RAM is short.
+u1-panic built U1 without PSRAM after a PSRAM fault on the bench; off the bench the module's PSRAM works, so U1 builds
+with it again. The build without PSRAM (CONFIG_SPIRAM=n) must still fit in internal RAM: these checks keep the pieces
+that make it fit and the guard that keeps esp-sr from writing through NULL when RAM is short.
 """
 import re
 import unittest
@@ -35,9 +35,11 @@ def define(src, name):
 
 
 class U1Config(unittest.TestCase):
-    def test_defaults_turn_psram_off(self):
+    def test_defaults_keep_psram(self):
+        # Plan u1-usb-diag: the module's PSRAM works off the bench, so U1 builds with it again (sdkconfig.defaults.esp32).
         conf = read(FW / "sdkconfig.defaults.u1")
-        self.assertRegex(conf, r"(?m)^CONFIG_SPIRAM=n$")
+        self.assertNotRegex(conf, r"(?m)^CONFIG_SPIRAM=n$")
+        self.assertRegex(read(FW / "sdkconfig.defaults.esp32"), r"(?m)^CONFIG_SPIRAM=y$")
         self.assertRegex(conf, r"(?m)^CONFIG_BT_BLE_ENABLED=n$")
         self.assertNotRegex(conf, r"(?m)^CONFIG_BT_A2DP_ENABLE=n$", "msbc_codec.c links the SBC code of A2DP")
 
