@@ -76,6 +76,7 @@
 #include "u1_audio.h"
 #include "hp_path_ctl.h"     // goal u1-audio-fix/005: headphone path (volume ramp, limiter, gate)
 #include "ul_gain_ctl.h"     // goal u1-audio-fix/003: mic path toward the phone (high-pass, AGC, no clipping)
+#include "echo_howl_ctl.h"   // goal u1-audio-fix/004: echo canceller, residual echo, howl notches on the mic path
 #else
 #include "esp_codec_dev.h"
 #include "esp_codec_dev_defaults.h"
@@ -1246,6 +1247,8 @@ static void i2s_tx_task(void *arg)
         // Goal u1-audio-fix/005: volume ramp, limiter at the amplifier's ceiling, gate, fades (hp_path_ctl.h)
         hp_path_run(mono_buf, stereo_buf, n, first, real);
         first = false;
+        // Goal u1-audio-fix/004: the reference of the echo canceller is what goes to the DAC (echo_howl_ctl.h)
+        echo_howl_ref_stereo(stereo_buf, n);
 #else
         (void)first;
         (void)real;
@@ -1362,6 +1365,12 @@ static void mic_rx_task(void *arg)
                 mono_buf[i] = (int16_t)lp_prev;
             }
         }
+
+#if BOARD_U1
+        // Goal u1-audio-fix/004: AEC (reference: the headphones), residual echo, howl notches; before the gate, the
+        // noise suppression and the gain toward the phone, on the linear signal (echo_howl_ctl.h)
+        echo_howl_run(mono_buf, n);
+#endif
 
         // === Step 3: Notch 50/150/250 Hz ===
         if (s_dsp.notch_on) {
@@ -2183,6 +2192,7 @@ static void print_help(void)
 #if BOARD_U1
     CMD_OUT("  hpa [nhpt|tda1308|clear] — headphone amp profile / path state");
     CMD_OUT("  ula [reset] — mic path toward the phone: levels in/out, gain, guard, clips (knobs: p list ul_)");
+    CMD_OUT("  eca [reset] — echo canceller + howl notches: ERLE, leak, sync, howls, time/frame (knobs: p list ec_)");
 #endif
     CMD_OUT("  tone 1|2|0 — 400/1000/1800 Hz, 1 s each (2: only 1800 Hz), instead of the mic");
     CMD_OUT("  mute on|off|toggle|? — silence to the phone (frames go on); key Rec toggles, green LED = muted");
@@ -2415,6 +2425,10 @@ static void process_cmd(char *line)
     } else if (strcmp(cmd, "ula") == 0) {
         // Goal u1-audio-fix/003: the mic path toward the phone (ul_gain_ctl.h)
         if (!ul_gain_cmd(line + 3, s_tp_out, sizeof(s_tp_out))) s_cmd_unknown = true;
+        CMD_OUT("%s", s_tp_out);
+    } else if (strcmp(cmd, "eca") == 0) {
+        // Goal u1-audio-fix/004: echo canceller and howl notches (echo_howl_ctl.h)
+        if (!echo_howl_cmd(line + 3, s_tp_out, sizeof(s_tp_out))) s_cmd_unknown = true;
         CMD_OUT("%s", s_tp_out);
 #endif
     } else if (strcmp(cmd, "hpf") == 0) {
@@ -3232,6 +3246,7 @@ void app_main(void)
 #if BOARD_U1
     hp_path_start();            // goal u1-audio-fix/005: hp_* knobs, the volume goes through the headphone path
     ul_gain_start();            // goal u1-audio-fix/003: ul_* knobs of the mic path toward the phone
+    echo_howl_start();          // goal u1-audio-fix/004: ec_* knobs, the echo/howl state (PSRAM)
 #endif
 
     // Bluetooth

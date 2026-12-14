@@ -44,6 +44,28 @@ The boot log has `TUNE params=N saved=S`.
 The old commands answer as before (`volume = N`, `hw_gain = N dB`, `agc=...`, `mute=...`) and go through the registry,
 so `p list` always shows what is in use.
 
+### Echo and howl (goal 004, `main/echo_howl.c`, `echo_howl_ctl.c`; command `eca`)
+
+On the mic frames after the high-pass of goal 003, before the gate/noise suppression and the gain toward the phone:
+an echo canceller with the signal given to the DAC as its reference (partitioned-block frequency-domain filter, two
+paths and a double-talk hold), a broadband residual-echo gain and a howl detector with up to 4 notches. `eca` prints
+ERLE, leak, two-path/double-talk counts, reference re-syncs, howls and notches (`f/depth`), the time per frame
+(`us_avg`, `us_max`, `cpu_pct` of a 15 ms frame) and the energy per 7.5 ms partition of the filter (`fgE=`: where the
+echo sits, to set `ec_delay_ms`); `eca reset` clears the filter and the notches.
+
+| Name | Type | Range | Default | What |
+|---|---|---|---|---|
+| `ec_on` | switch | 0/1 | 1 | echo canceller + residual echo stage |
+| `ec_delay_ms` | float | 0 … 150 ms | see `calib/echo_howl.json` | reference write → echo at the mic, minus a lead; the filter covers this + `ec_parts` × 7.5 ms |
+| `ec_parts` | int | 1 … 8 | 8 | filter length in 7.5 ms partitions |
+| `ec_res_db` | float | 0 … 30 dB | 6 | deepest residual-echo attenuation, 0 off |
+| `ec_howl` | switch | 0/1 | 1 | howl detector + notches |
+| `ec_howl_db` | float | 6 … 40 dB | 24 | deepest notch (start 18 dB, +6 dB per further detection) |
+| `ec_howl_th` | float | 6 … 30 dB | 15 | a peak this far over the 300–3500 Hz mean is a candidate (plus 15 dB over every peak one F0 away, 120 ms steady) |
+
+PC: `tools/dsp/echo_offline.py CALL_DIR [--mic up|sent] [--set delay_ms=35 ...]` (names: aec_on delay_ms parts res_db howl_on howl_db howl_th_db) runs the same C file
+(`echohost.dll`, `tools/ota_test/build_echo.cmd`) over a call record; tests `run_tests.py --only echo_howl`.
+
 ### Headphone path (goal 005, `main/hp_path.c`, `hp_path_ctl.c`; command `hpa`)
 
 The call audio toward the headphones after the call AGC: spike repair, DC block, optional low-pass, the volume `vol_db`

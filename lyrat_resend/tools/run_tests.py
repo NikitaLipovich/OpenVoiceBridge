@@ -179,6 +179,11 @@ CHECKS = [
                  "hostile bursts, test source, settings changed mid-way), nothing over ul_lim_db, talkers to -20..-24 dBFS, "
                  "the high-pass, fixed gain; knob names and the glue in main.c",
        "test_ul_gain", TESTS, 300, 2),
+    ut("echo_howl", "echo and howl control of U1 (plan u1-audio-fix goal 004): the firmware's echo_howl.c on the PC "
+                   "(echohost.dll, built on first use) on synthetic voices: AEC >= 20 dB and after a path change, double "
+                   "talk no worse than off, a feedback loop held by the notches and by the AEC, no notch on voices, steady "
+                   "tone notched then released, the reference delay sample-exact, stalls re-synced; the glue in main.c",
+       "test_echo_howl", TESTS, 300, 2),
     ut("updater", "the LyraT through its updater vs the simulator: image over Wi-Fi, a bad image kept out, no network "
                   "then the UART way, fw.py --via auto, every start through the updater (goal 096)",
        "test_updater", TESTS, 1500, 74, images=True,
