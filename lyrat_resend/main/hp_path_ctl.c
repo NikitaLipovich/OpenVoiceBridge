@@ -14,6 +14,7 @@ static hp_state_t s_st;
 static int16_t s_mono[256];
 static int s_tp_amp = -1;
 static volatile bool s_clear_req;
+static volatile int s_ch;           // 0 both slots, 1 left only, 2 right only (005 #001: which ear clicks)
 
 static const char *amp_name(int a) { return a == HP_AMP_TDA1308 ? "tda1308" : "nhpt"; }
 
@@ -40,6 +41,7 @@ static float ap_rel(float v) { s_cfg.rel_ms = v; return v; }
 static float ap_dck(float v) { s_cfg.dck = v != 0.0f; return s_cfg.dck; }
 static float ap_gate_db(float v) { s_cfg.gate_db = v; return v; }
 static float ap_gate_ms(float v) { s_cfg.gate_ms = v; return v; }
+static float ap_ch(float v) { s_ch = (int)v; return (float)s_ch; }
 static float ap_apll(float v) { return u1_audio_set_apll(v != 0.0f) ? 1.0f : 0.0f; }
 
 void hp_path_start(void)
@@ -77,6 +79,9 @@ void hp_path_start(void)
     // nosave (005 #003): a reset always brings the old clock back
     tp_register(&(tp_def_t){.name = "hp_apll", .type = TP_BOOL, .min = 0, .max = 1, .step = 1, .def = 0,
                             .flags = TP_NOSAVE, .apply = ap_apll});
+    // Incident 001: the sound in one slot only, the other zeros (does a click follow the signal or stay in one ear)
+    tp_register(&(tp_def_t){.name = "hp_ch", .type = TP_INT, .min = 0, .max = 2, .step = 1, .def = 0,
+                            .flags = TP_NOSAVE, .apply = ap_ch});
 }
 
 void hp_path_run(const int16_t *mono, int16_t *stereo, size_t n, bool first, size_t real)
@@ -90,9 +95,10 @@ void hp_path_run(const int16_t *mono, int16_t *stereo, size_t n, bool first, siz
         hp_process(&s_st, &s_cfg, mono, s_mono, n, u1_audio_vol_db(), first, real);
         src = s_mono;
     }
+    int ch = s_ch;
     for (size_t i = 0; i < n; i++) {
-        stereo[i * 2] = src[i];
-        stereo[i * 2 + 1] = src[i];
+        stereo[i * 2] = ch == 2 ? 0 : src[i];
+        stereo[i * 2 + 1] = ch == 1 ? 0 : src[i];
     }
 }
 
@@ -110,11 +116,11 @@ bool hp_path_cmd(const char *args, char *out, size_t cap)
     }
     float ceil = s_cfg.ceil_db[s_cfg.amp == HP_AMP_TDA1308 ? HP_AMP_TDA1308 : HP_AMP_NHPT];
     snprintf(out, cap,
-             "hpa amp=%s ceil=%.1f on=%d vol=%.1f dc=%.0f lpf=%.0f ramp=%.0f fade=%.0f rel=%.0f dck=%d gate=%.0f/%.0f apll=%d"
+             "hpa amp=%s ceil=%.1f on=%d vol=%.1f dc=%.0f lpf=%.0f ramp=%.0f fade=%.0f rel=%.0f dck=%d gate=%.0f/%.0f apll=%d ch=%d"
              " | frames=%lu starts=%lu tails=%lu peak=%.1f lim=%lu gr_min=%.1f clamps=%lu spikes=%lu gated=%lu",
              amp_name(s_cfg.amp), (double)ceil, s_cfg.on, (double)u1_audio_vol_db(), (double)s_cfg.dc_hz,
              (double)s_cfg.lpf_hz, (double)s_cfg.ramp_ms, (double)s_cfg.fade_ms, (double)s_cfg.rel_ms, s_cfg.dck,
-             (double)s_cfg.gate_db, (double)s_cfg.gate_ms, (int)tp_value(tp_find("hp_apll")),
+             (double)s_cfg.gate_db, (double)s_cfg.gate_ms, (int)tp_value(tp_find("hp_apll")), s_ch,
              (unsigned long)s_st.frames, (unsigned long)s_st.starts, (unsigned long)s_st.tails,
              (double)(20.0f * log10f(s_st.peak_out + 1e-9f)), (unsigned long)s_st.lim_samples,
              (double)(20.0f * log10f(s_st.min_gr)), (unsigned long)s_st.clamps, (unsigned long)s_st.spikes,
