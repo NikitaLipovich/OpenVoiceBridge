@@ -43,6 +43,13 @@ int32_t u1_pcm_gain_q8(int db)
     return (int32_t)lroundf(256.0f * powf(10.0f, (float)db / 20.0f));
 }
 
+int32_t u1_pcm_vol_q15_db(float db)
+{
+    if (!(db > U1_VOL_DB_OFF)) return 0;
+    if (db > 0.0f) db = 0.0f;
+    return (int32_t)lroundf(32767.0f * powf(10.0f, db / 20.0f));
+}
+
 int32_t u1_pcm_vol_q15(int percent)
 {
     if (percent < 0) percent = 0;

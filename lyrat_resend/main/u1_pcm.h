@@ -21,3 +21,7 @@ void u1_pcm_to_dac(const int16_t *stereo, int32_t *words, size_t frames, int32_t
 // dB (0..40) to the gain_q8 of u1_pcm_from_mic; percent (0..100) to the vol_q15 of u1_pcm_to_dac.
 int32_t u1_pcm_gain_q8(int db);
 int32_t u1_pcm_vol_q15(int percent);
+// Headphone volume in dB (plan u1-audio-fix goal 002: 0.5 dB steps from the PC) to vol_q15; U1_VOL_DB_OFF or lower
+// is silence, above 0 dB is 0 dB.
+#define U1_VOL_DB_OFF  (-60.0f)
+int32_t u1_pcm_vol_q15_db(float db);

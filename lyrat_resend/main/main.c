@@ -83,6 +83,8 @@
 #include "aec.h"
 #include "call_limit.h"
 #include "call_agc.h"
+#include "tune_params.h"
+#include "tune_params_nvs.h"
 #include "spectral_ns.h"
 #include "msbc_codec.h"
 #include "plc.h"
@@ -2016,6 +2018,63 @@ static void print_cpu(void)
             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 }
 
+// ---------------------------------------------------------------------------
+// Tuning parameters (plan u1-audio-fix goal 002, docs/PARAMS.md): the registry of tune_params.c, saved in NVS. The old
+// commands vol, hw, agc and mute go through it, so "p list" always shows what is in use. DSP modules register their
+// own parameters with tp_register() from their start (before the tasks), main.c only calls that start.
+// ---------------------------------------------------------------------------
+
+static int s_tp_agc = -1, s_tp_mute = -1;
+static char s_tp_out[CMD_CAP_BYTES - 4];       // one reply of "p", under s_cmd_mutex
+
+#if BOARD_U1
+static int s_tp_vol = -1, s_tp_hw = -1;
+static float tp_apply_vol_db(float db) { return u1_audio_set_vol_db(db); }
+static float tp_apply_hw_db(float db) { return (float)u1_audio_set_gain_db((int)db); }
+#endif
+
+static float tp_apply_agc(float on)
+{
+    // As "agc on" always did: on restarts the AGC from call_gain, off is the old call_gain + clip path (goal 113).
+    if (on != 0.0f) {
+        s_agc_reset_req = 1;
+        s_dsp.agc_on = 1;
+    } else {
+        s_dsp.agc_on = 0;
+    }
+    return (float)s_dsp.agc_on;
+}
+
+static float tp_apply_mute(float on)
+{
+    mic_mute_set(on != 0.0f ? MM_ON : MM_OFF, "cmd");
+    return (float)s_mm.muted;
+}
+
+static float tp_read_mute(void) { return (float)s_mm.muted; }
+
+static void tune_params_start(void)
+{
+    tp_init(tune_params_nvs_store());
+#if BOARD_U1
+    s_tp_vol = tp_register(&(tp_def_t){.name = "vol_db", .type = TP_FLOAT, .min = U1_VOL_DB_OFF, .max = 0.0f,
+                                       .step = 0.5f, .def = 0.0f, .apply = tp_apply_vol_db});
+    s_tp_hw = tp_register(&(tp_def_t){.name = "hw_db", .type = TP_INT, .min = 0, .max = 40, .step = 1,
+                                      .def = U1_MIC_GAIN_DB_DEFAULT, .apply = tp_apply_hw_db});
+#endif
+    s_tp_agc = tp_register(&(tp_def_t){.name = "agc", .type = TP_BOOL, .min = 0, .max = 1, .step = 1, .def = 1,
+                                       .apply = tp_apply_agc});
+    s_tp_mute = tp_register(&(tp_def_t){.name = "mute", .type = TP_BOOL, .min = 0, .max = 1, .step = 1, .def = 0,
+                                        .flags = TP_NOSAVE, .apply = tp_apply_mute, .read = tp_read_mute});
+    char line[96];
+    int saved = 0;
+    for (int i = 0; i < tp_count(); i++) {
+        tp_format(i, line, sizeof(line));
+        if (strstr(line, " saved")) saved++;
+    }
+    ESP_LOGI(TAG, "TUNE params=%d saved=%d", tp_count(), saved);
+}
+
 static void print_help(void)
 {
     CMD_OUT("=== MIC Pipeline (toggle, or 0/1) ===");
@@ -2028,6 +2087,8 @@ static void print_help(void)
     CMD_OUT("  Step 6: aec    — Echo cancel");
     CMD_OUT("  Step 7: ns %s — noise suppression; sns N — submode", voice_ns_names());
     CMD_OUT("  nscal  — sns takes a new noise profile, stay quiet for a second");
+    CMD_OUT("=== Tuning (docs/PARAMS.md) ===");
+    CMD_OUT("  p list [FROM] | p get NAME | p set NAME V | p save | p defaults | p reset");
     CMD_OUT("=== Other ===");
     CMD_OUT("  lim    — Soft limiter (call)");
     CMD_OUT("  cg N   — Call gain (1-8); with agc on, the starting gain");
@@ -2251,6 +2312,10 @@ static void process_cmd(char *line)
         print_help();
     } else if (strcmp(cmd, "status") == 0 || strcmp(cmd, "s") == 0) {
         print_status();
+    } else if (strcmp(cmd, "p") == 0) {
+        // Goal u1-audio-fix/002: the parameter registry (docs/PARAMS.md); a bad request answers with status 1
+        if (!tp_command(line + 1, s_tp_out, sizeof(s_tp_out))) s_cmd_unknown = true;
+        CMD_OUT("%s", s_tp_out);
     } else if (strcmp(cmd, "hpf") == 0) {
         CMD_OUT("hpf = %d", toggle(&s_dsp.hpf_on, val));
     } else if (strcmp(cmd, "notch") == 0) {
@@ -2313,10 +2378,9 @@ static void process_cmd(char *line)
         const char *a = line + 3;
         while (*a == ' ') a++;
         if (strcmp(a, "on") == 0) {
-            s_agc_reset_req = 1;
-            s_dsp.agc_on = 1;
+            tp_set(s_tp_agc, 1.0f);
         } else if (strcmp(a, "off") == 0) {
-            s_dsp.agc_on = 0;
+            tp_set(s_tp_agc, 0.0f);
         }
         const call_agc_t *g = &s_agc;
         CMD_OUT("agc=%d gain_db=%.1f level_db=%.1f floor_db=%.1f target_db=%.0f frames=%"PRIu32" speech=%"PRIu32
@@ -2387,7 +2451,8 @@ static void process_cmd(char *line)
     } else if (strcmp(cmd, "hw") == 0) {
         // hw N — microphone gain, 0-40 dB: the ES8388's analog PGA, on U1 a digital gain of the MEMS samples
 #if BOARD_U1
-        CMD_OUT("hw_gain = %d dB", u1_audio_set_gain_db(val));
+        if (val >= 0 && val <= 40) tp_set(s_tp_hw, (float)val);
+        CMD_OUT("hw_gain = %d dB", u1_audio_set_gain_db(-1));
 #else
         if (val >= 0 && val <= 40 && s_codec_dev) {
             esp_codec_dev_set_in_gain(s_codec_dev, (float)val);
@@ -2397,7 +2462,9 @@ static void process_cmd(char *line)
     } else if (strcmp(cmd, "vol") == 0) {
         // vol N — headphone volume 0-100: the ES8388's output, on U1 a digital scale before the PCM5102A
 #if BOARD_U1
-        CMD_OUT("volume = %d", u1_audio_set_vol(val));
+        // the percent scale of before as a level in dB of the registry: 100 * 10^(dB/20), 0 = silence
+        if (val >= 0 && val <= 100) tp_set(s_tp_vol, val ? 20.0f * log10f((float)val / 100.0f) : U1_VOL_DB_OFF);
+        CMD_OUT("volume = %d", u1_audio_set_vol(-1));
 #else
         if (val >= 0 && val <= 100 && s_codec_dev) {
             esp_codec_dev_set_out_vol(s_codec_dev, val);
@@ -2443,7 +2510,7 @@ static void process_cmd(char *line)
         while (*a == ' ') a++;
         if (strcmp(a, "on") == 0 || strcmp(a, "off") == 0 || strcmp(a, "toggle") == 0) {
             int was = s_mm.muted;
-            mic_mute_set(strcmp(a, "on") == 0 ? MM_ON : strcmp(a, "off") == 0 ? MM_OFF : MM_TOGGLE, "cmd");
+            tp_set(s_tp_mute, strcmp(a, "on") == 0 ? 1.0f : strcmp(a, "off") == 0 ? 0.0f : (float)!was);
             snprintf(text, sizeof(text), "mute=%s (was %s)", mm_state_name(s_mm.muted), mm_state_name(was));
         } else {
             mm_t view = s_mm;
@@ -3042,6 +3109,7 @@ void app_main(void)
     ESP_ERROR_CHECK(audio_init());
     heap_mark("audio");
     mic_mute_init();
+    tune_params_start();        // goal u1-audio-fix/002: saved values of the knobs; DSP modules register after this
 
     // Bluetooth
     panic_rec_stage(PANIC_STAGE_BT);

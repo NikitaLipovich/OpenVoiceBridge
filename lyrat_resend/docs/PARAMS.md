@@ -1,0 +1,73 @@
+# Tuning parameters of the headset (registry, NVS, hp_tune)
+
+Plan u1-audio-fix goal 002. Every knob of the sound on U1 is one entry of a registry: name, type, range, step,
+built-in default and the function that applies a value. The console command `p` reads and changes them over the
+control channel (`s3_uart.py cmd "p ..."`), `p save` keeps them in NVS across reboots, `hp_tune.py` turns them with keys
+and loads the defaults of the PC calibration (`calib.json`).
+
+Code: `main/tune_params.c/.h` (plain C, the PC builds it: `tools/ota_test/build_tune.cmd` → `tunehost.dll`),
+`main/tune_params_nvs.c/.h` (the NVS store, namespace `tune`, one 4-byte float blob per name), glue in `main.c`
+(`tune_params_start()`, the command `p`, the old commands). Tests: `run_tests.py --only tune_params`.
+
+## Commands
+
+| Command | Answer |
+|---|---|
+| `p list [FROM]` | `params n=N from=F[ next=K]` then one line per parameter from index F, as many as fit one reply (1023 bytes); `next=K` when more follow |
+| `p get NAME` | the line of NAME |
+| `p set NAME VALUE` | applies VALUE (a number; `on`/`off` for switches), clamped to the range, int/switch rounded; answers the line. Not saved |
+| `p save` | `p save ok saved=S erased=E`: stores every value that differs from its default, erases the others (so a later firmware default reaches an untouched knob); `TP_NOSAVE` never stored |
+| `p defaults` | every built-in default applied now; the store stays until the next `p save` |
+| `p reset` | every built-in default applied and every saved value erased |
+
+A bad request (unknown name, no number, unknown sub-command) answers with status 1 and the reason.
+The line of a parameter: `NAME=VALUE def=D min=A max=B step=S t=f|i|b[ nosave][ saved]` (`saved`: the store holds a value).
+The boot log has `TUNE params=N saved=S`.
+
+## Parameters now
+
+| Name | Type | Range | Default | Old command (unchanged) | Note |
+|---|---|---|---|---|---|
+| `vol_db` | float | −60 … 0 dB, step 0.5 | 0 | `vol N` (0..100 %: `vol_db = 20·log10(N/100)`, 0 = −60 = silence) | digital scale before the PCM5102A (U1 only) |
+| `hw_db` | int | 0 … 40 dB | 18 (`U1_MIC_GAIN_DB_DEFAULT`) | `hw N` | digital gain of the MEMS samples (U1 only) |
+| `agc` | switch | 0/1 | 1 | `agc on\|off` | call AGC toward the headphones (goal 113) |
+| `mute` | switch, nosave | 0/1 | 0 | `mute on\|off\|toggle`, key | a boot always starts with the mic on |
+
+The old commands answer as before (`volume = N`, `hw_gain = N dB`, `agc=...`, `mute=...`) and go through the registry,
+so `p list` always shows what is in use.
+
+## Registering a parameter (goals 003–005)
+
+Each DSP module keeps its state in its own file (`main/ul_gain.c`, `main/echo_howl.c`, `main/hp_path.c`, R11) and
+registers its knobs from its start function, which `app_main` calls after `tune_params_start()` and before the tasks:
+
+```c
+#include "tune_params.h"
+
+static volatile float s_hpf_hz;
+static float apply_hpf_hz(float v) { s_hpf_hz = v; return v; }   // runs in the console task: keep it short
+
+void ul_gain_start(void)
+{
+    tp_register(&(tp_def_t){.name = "ul_hpf_hz", .type = TP_FLOAT, .min = 20, .max = 300, .step = 10,
+                            .def = 80, .apply = apply_hpf_hz});
+}
+```
+
+Rules: name ≤ 15 chars of `a-z 0-9 _` (it is the NVS key), unique, prefix per module (`ul_`, `ec_`, `hp_`); `apply`
+puts the value in effect and returns what is in use (it may clamp further); the audio task reads the module's variable
+(volatile, or a word written at once); `read` only when something else changes the value (a key). At most `TP_MAX` (48)
+parameters. `tp_register` applies the saved value if there is one, else the default — so register after the module's
+state exists. A switch is `TP_BOOL` with min 0, max 1.
+
+## hp_tune.py and the calibration
+
+`tools/bench/hp_tune.py` (keys live; `list`, `get`, `set`, `save`, `defaults calib.json [--save]` as commands):
+`+`/`-` volume ±0.5 dB, `]`/`[` ±3 dB, `0` volume 0 dB; up/down (`j`/`k`) pick a parameter, right/left (`.`/`,`) one step
+of it, space flips a switch or brings a number back to its default; `a` AGC, `m` mute, `l` list, `i` AGC state, `s` save
+on the board, `d` load `--calib`, `q` prints what differs from the defaults. A lost answer is asked again with the same
+seq (the board answers from its copy and does not run it twice).
+
+`calib.json` (written by the PC calibration of goals 003–005): `{"params": {"vol_db": -6, "hw_db": 18, ...}}` or the
+same names at the top level; non-number keys are ignored, names the board does not have are listed and skipped.
+`hp_tune.py defaults calib.json --save` applies and saves them.

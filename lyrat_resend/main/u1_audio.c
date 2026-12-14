@@ -2,6 +2,7 @@
 #include "sdkconfig.h"
 #include "u1_audio.h"
 
+#include <math.h>
 #include <stdlib.h>
 
 #include "driver/i2s_std.h"
@@ -18,6 +19,7 @@ static const char *TAG = "U1AUD";
 static i2s_chan_handle_t s_tx, s_rx;
 static volatile int32_t s_gain_q8, s_vol_q15;
 static volatile int s_gain_db = U1_MIC_GAIN_DB_DEFAULT, s_vol = U1_VOL_DEFAULT, s_slot;
+static volatile float s_vol_db;         // what u1_audio_set_vol_db() last put in effect
 static int32_t s_rx_words[U1_MAX_FRAMES * 2], s_tx_words[U1_MAX_FRAMES * 2];
 
 esp_err_t u1_audio_init(int frames_per_dma)
@@ -91,8 +93,20 @@ int u1_audio_set_vol(int percent)
     if (percent >= 0 && percent <= 100) {
         s_vol = percent;
         s_vol_q15 = u1_pcm_vol_q15(percent);
+        s_vol_db = percent ? 20.0f * log10f((float)percent / 100.0f) : U1_VOL_DB_OFF;
     }
     return s_vol;
+}
+
+float u1_audio_set_vol_db(float db)
+{
+    if (db != db) return s_vol_db;
+    if (db > 0.0f) db = 0.0f;
+    if (db < U1_VOL_DB_OFF) db = U1_VOL_DB_OFF;
+    s_vol_db = db;
+    s_vol_q15 = u1_pcm_vol_q15_db(db);
+    s_vol = db <= U1_VOL_DB_OFF ? 0 : (int)lroundf(100.0f * powf(10.0f, db / 20.0f));
+    return db;
 }
 
 int u1_audio_mic_slot(void) { return s_slot; }
