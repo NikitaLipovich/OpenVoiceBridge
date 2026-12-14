@@ -10,6 +10,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "esp_freertos_hooks.h"
 #include "tune_params.h"
 
 #define EC_LOG_FRAMES   400     // 6 s of 15 ms frames
@@ -35,6 +36,15 @@ static volatile int s_deg;
 static uint32_t s_win_sum, s_win_n;
 static int s_hard_run;
 static volatile uint32_t s_deg_events;
+static volatile int64_t s_idle1_us;     // last time the idle task of core 1 ran
+static int64_t s_starve_deg_us;         // last step down for starvation
+static volatile uint32_t s_starve_events;
+
+static bool idle1_hook(void)
+{
+    s_idle1_us = esp_timer_get_time();
+    return true;
+}
 
 // The settings in effect at degradation level d (from what the registry asks for).
 static eh_cfg_t degraded(const eh_cfg_t *want, int d)
@@ -74,6 +84,7 @@ void echo_howl_start(void)
     eh_defaults(&d);
     d.delay_ms = EC_DELAY_MS_DEFAULT;
     d.parts = EC_PARTS_DEFAULT;
+    d.aec_on = EC_AEC_DEFAULT;
     s_cfg = d;
     // PSRAM first: the internal RAM is what Bluetooth and the DMA buffers live on (goal u1-panic/002)
     s_eh = heap_caps_malloc(sizeof(echo_howl_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -103,6 +114,7 @@ void echo_howl_start(void)
     eh_cfg_t c = s_cfg;
     eh_init(s_eh, &c);
     s_seen = s_gen;
+    esp_register_freertos_idle_hook_for_cpu(idle1_hook, 1);
     ESP_LOGI(TAG, "echo/howl %u bytes in %s: aec=%d delay=%.0f ms parts=%d res=%.0f dB howl=%d depth=%.0f th=%.0f",
              (unsigned)sizeof(echo_howl_t), s_in_psram ? "PSRAM" : "internal RAM", c.aec_on, (double)c.delay_ms,
              c.parts, (double)c.res_db, c.howl_on, (double)c.howl_db, (double)c.howl_th_db);
@@ -161,6 +173,13 @@ void echo_howl_run(int16_t *buf, size_t n)
     s_win_n++;
     s_hard_run = dt > 2 * EC_BUDGET_US ? s_hard_run + 1 : 0;
     int over = s_hard_run >= EC_BUDGET_HARD || (s_win_n >= EC_BUDGET_WIN && s_win_sum / s_win_n > EC_BUDGET_US);
+    int64_t idle = s_idle1_us;
+    if (idle && t0 - idle > EC_STARVE_US && t0 - s_starve_deg_us > EC_STARVE_US) {
+        over = 1;
+        s_starve_deg_us = t0;
+        s_starve_events++;
+        ESP_LOGW(TAG, "EC core 1 idle starved %u ms", (unsigned)((t0 - idle) / 1000));
+    }
     if (s_win_n >= EC_BUDGET_WIN) s_win_sum = s_win_n = 0;
     if (over && s_deg < EC_DEG_MAX) {
         s_deg++;
@@ -210,7 +229,7 @@ bool echo_howl_cmd(const char *args, char *out, size_t cap)
                      "eca aec=%d delay_ms=%.0f parts=%d res_db=%.0f howl=%d frames=%u blocks=%u erle_db=%.1f leak=%.3f "
                      "res_g=%.2f adapted=%d fg_updates=%u bg_resets=%u dt_blocks=%u diverged=%u resets=%u resyncs=%u "
                      "underruns=%u howls=%u last_howl_hz=%.0f us_avg=%u us_max=%u us_max_all=%u cpu_pct=%.1f mem=%u %s "
-                     "deg=%d deg_events=%u notches=%d",
+                     "deg=%d deg_events=%u starved=%u off=%d..%d notches=%d",
                      s_eh->cfg.aec_on, (double)s_eh->cfg.delay_ms, s_eh->cfg.parts, (double)s_eh->cfg.res_db,
                      s_eh->cfg.howl_on, (unsigned)st->frames, (unsigned)st->blocks, (double)eh_erle_db(s_eh),
                      (double)s_eh->leak, (double)s_eh->res_g, s_eh->adapted, (unsigned)st->fg_updates,
@@ -218,7 +237,9 @@ bool echo_howl_cmd(const char *args, char *out, size_t cap)
                      (unsigned)st->resyncs, (unsigned)st->underruns, (unsigned)st->howls, (double)st->last_howl_hz,
                      (unsigned)(n ? sum / n : 0), (unsigned)mx, (unsigned)s_t_max_all,
                      n ? (double)sum / n / 15000.0 * 100.0 : 0.0, (unsigned)sizeof(echo_howl_t),
-                     s_in_psram ? "psram" : "internal", s_deg, (unsigned)s_deg_events, k);
+                     s_in_psram ? "psram" : "internal", s_deg, (unsigned)s_deg_events, (unsigned)s_starve_events,
+                     (int)st->off_min, (int)st->off_max, k);
+    s_eh->st.off_min = s_eh->st.off_max = 0;     // racy with the audio task: a look only
     for (int i = 0; i < k && w > 0 && (size_t)w < cap; i++)
         w += snprintf(out + w, cap - (size_t)w, " %.0f/%.0f", (double)f[i], (double)dp[i]);
     // where the echo sits: energy of each 7.5 ms partition of the foreground filter, dB (read racy, for a look only)

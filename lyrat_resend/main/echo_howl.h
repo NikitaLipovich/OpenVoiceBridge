@@ -82,6 +82,8 @@ typedef struct {
 typedef struct {
     uint32_t frames, blocks;        // processed
     uint32_t resyncs, underruns;    // reference timeline
+    int32_t  off_min, off_max;      // where the mic side's reference was against the wanted place, samples (cleared by
+                                    // the reader of the stats); |off| > EH_SYNC_TOL makes a re-sync
     uint32_t diverged, resets;      // AEC guard: blocks the background filter was halved, filter resets
     uint32_t fg_updates, bg_resets; // two-path: background copied to foreground, foreground back to background
     uint32_t dt_blocks;             // blocks the double-talk test held the adaptation

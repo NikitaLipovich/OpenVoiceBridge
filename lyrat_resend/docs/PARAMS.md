@@ -54,13 +54,14 @@ ERLE, leak, two-path/double-talk counts, reference re-syncs, howls and notches (
 echo sits, to set `ec_delay_ms`), `deg=` the CPU degradation level; `eca reset` clears the filter, the notches and the level.
 CPU budget: half a frame (7.5 ms, mean of 64 frames, or 3 frames in a row over 15 ms); over it the stage steps down by
 itself - AEC partitions halved three times, then the AEC bypassed, then everything bypassed (log `EC over budget`) -
-and stays there until `eca reset` or an `ec_*` change.
+and stays there until `eca reset` or an `ec_*` change. The same step down when the idle task of core 1 has not run for
+400 ms (the core is full, whoever eats it; `starved=` in `eca`): the task watchdog would panic at 5 s.
 
 | Name | Type | Range | Default | What |
 |---|---|---|---|---|
-| `ec_on` | switch | 0/1 | 1 | echo canceller + residual echo stage |
+| `ec_on` | switch | 0/1 | 0 | echo canceller + residual echo stage (off: no headphone->MEMS echo on the call record, ERL >= 31 dB; ~3 ms a frame) |
 | `ec_delay_ms` | float | 0 … 150 ms | see `calib/echo_howl.json` | reference write → echo at the mic, minus a lead; the filter covers this + `ec_parts` × 7.5 ms |
-| `ec_parts` | int | 1 … 8 | 8 | filter length in 7.5 ms partitions |
+| `ec_parts` | int | 1 … 8 | 4 | filter length in 7.5 ms partitions |
 | `ec_res_db` | float | 0 … 30 dB | 6 | deepest residual-echo attenuation, 0 off |
 | `ec_howl` | switch | 0/1 | 1 | howl detector + notches |
 | `ec_howl_db` | float | 6 … 40 dB | 24 | deepest notch (start 18 dB, +6 dB per further detection) |

@@ -1,0 +1,12 @@
+{
+ "params": {
+  "ec_on": 0,
+  "ec_delay_ms": 60.0,
+  "ec_parts": 4,
+  "ec_res_db": 6.0,
+  "ec_howl": 1,
+  "ec_howl_db": 24.0,
+  "ec_howl_th": 15.0
+ },
+ "source": "u1-audio-fix 004: ec_on 0 - call 20261214-221015 has no headphone->MEMS echo (ERL >= 31 dB) and the AEC with WebRTC NS starves core 1 on a tap test (the guard bypasses it); ec_delay_ms 60 - reference place wandered -960..+720 samples on the bench, 20 ms ran past the write point; howl 24 dB / th 15 dB - real howl of 20261119-114324 down 22-25 dB, no notch on the voices of 20261214-221015 and 20261208-211801"
+}

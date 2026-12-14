@@ -229,6 +229,8 @@ int eh_ref_take(echo_howl_t *h, int16_t *ref, int n, int ahead)
         h->st.resyncs++;
     } else {
         int32_t off = (int32_t)(h->rd - want);
+        if (off < h->st.off_min) h->st.off_min = off;
+        if (off > h->st.off_max) h->st.off_max = off;
         if (off > EH_SYNC_TOL || off < -EH_SYNC_TOL) {
             h->rd = want;
             h->st.resyncs++;
