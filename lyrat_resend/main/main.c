@@ -75,6 +75,7 @@
 #if BOARD_U1
 #include "u1_audio.h"
 #include "hp_path_ctl.h"     // goal u1-audio-fix/005: headphone path (volume ramp, limiter, gate)
+#include "ul_gain_ctl.h"     // goal u1-audio-fix/003: mic path toward the phone (high-pass, AGC, no clipping)
 #else
 #include "esp_codec_dev.h"
 #include "esp_codec_dev_defaults.h"
@@ -1331,7 +1332,11 @@ static void mic_rx_task(void *arg)
         }
 #endif
 
-        // === Step 1: HPF 80 Hz ===
+        // === Step 1: HPF 80 Hz === (U1 with ul_on: the high-pass of goal u1-audio-fix/003 instead, ul_gain_ctl.h)
+#if BOARD_U1
+        if (ul_gain_run_pre(mono_buf, n)) {
+        } else
+#endif
         if (s_dsp.hpf_on) {
             for (size_t i = 0; i < n; i++) {
                 int32_t x = mono_buf[i];
@@ -1452,6 +1457,10 @@ after_dsp:
         voice_ns_frame(mono_buf, n);
 
         // === SW Gain (AFTER SNS — amplify clean signal, not noise) ===
+        // U1 with ul_on: the AGC and the peak guard of goal u1-audio-fix/003 instead (no clipping, one frame late)
+#if BOARD_U1
+        if (!ul_gain_run_post(mono_buf, n))
+#endif
         {
             int mg = s_dsp.mic_gain;
             if (mg > 1) {
@@ -2173,6 +2182,7 @@ static void print_help(void)
     CMD_OUT("  vol N  — ES8388 output vol (0-100)");
 #if BOARD_U1
     CMD_OUT("  hpa [nhpt|tda1308|clear] — headphone amp profile / path state");
+    CMD_OUT("  ula [reset] — mic path toward the phone: levels in/out, gain, guard, clips (knobs: p list ul_)");
 #endif
     CMD_OUT("  tone 1|2|0 — 400/1000/1800 Hz, 1 s each (2: only 1800 Hz), instead of the mic");
     CMD_OUT("  mute on|off|toggle|? — silence to the phone (frames go on); key Rec toggles, green LED = muted");
@@ -2401,6 +2411,10 @@ static void process_cmd(char *line)
     } else if (strcmp(cmd, "hpa") == 0) {
         // Goal u1-audio-fix/005: headphone amplifier profile and the path's state (hp_path_ctl.h)
         if (!hp_path_cmd(line + 3, s_tp_out, sizeof(s_tp_out))) s_cmd_unknown = true;
+        CMD_OUT("%s", s_tp_out);
+    } else if (strcmp(cmd, "ula") == 0) {
+        // Goal u1-audio-fix/003: the mic path toward the phone (ul_gain_ctl.h)
+        if (!ul_gain_cmd(line + 3, s_tp_out, sizeof(s_tp_out))) s_cmd_unknown = true;
         CMD_OUT("%s", s_tp_out);
 #endif
     } else if (strcmp(cmd, "hpf") == 0) {
@@ -3217,6 +3231,7 @@ void app_main(void)
     tune_params_start();        // goal u1-audio-fix/002: saved values of the knobs; DSP modules register after this
 #if BOARD_U1
     hp_path_start();            // goal u1-audio-fix/005: hp_* knobs, the volume goes through the headphone path
+    ul_gain_start();            // goal u1-audio-fix/003: ul_* knobs of the mic path toward the phone
 #endif
 
     // Bluetooth

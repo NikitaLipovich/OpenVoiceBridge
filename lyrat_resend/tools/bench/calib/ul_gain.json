@@ -1,0 +1,14 @@
+{
+ "params": {
+  "hw_db": 0,
+  "ul_on": 1,
+  "ul_hpf_hz": 100.0,
+  "ul_agc": 1,
+  "ul_target_db": -22.5,
+  "ul_gain_db": 10.0,
+  "ul_max_db": 18.0,
+  "ul_min_db": -12.0,
+  "ul_lim_db": -2.0
+ },
+ "source": "u1-audio-fix 003 step2_eval.py on 20261214-221015"
+}

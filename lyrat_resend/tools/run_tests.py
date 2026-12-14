@@ -174,6 +174,11 @@ CHECKS = [
                  "ceiling (nhpt/tda1308), gate to exact zeros in pauses, spike repair that leaves loud high tones alone, "
                  "DC block, low-pass; the glue in main.c/hp_path_ctl.c",
        "test_hp_path", TESTS, 300, 2),
+    ut("ul_gain", "the U1 mic path toward the phone (plan u1-audio-fix goal 003): the firmware's ul_gain.c on the PC "
+                 "(ulgainhost.dll, built on first use) against its Python mirror ulgain.py sample for sample (talkers, "
+                 "hostile bursts, test source, settings changed mid-way), nothing over ul_lim_db, talkers to -20..-24 dBFS, "
+                 "the high-pass, fixed gain; knob names and the glue in main.c",
+       "test_ul_gain", TESTS, 300, 2),
     ut("updater", "the LyraT through its updater vs the simulator: image over Wi-Fi, a bad image kept out, no network "
                   "then the UART way, fw.py --via auto, every start through the updater (goal 096)",
        "test_updater", TESTS, 1500, 74, images=True,

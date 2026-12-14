@@ -29,9 +29,17 @@ The boot log has `TUNE params=N saved=S`.
 | Name | Type | Range | Default | Old command (unchanged) | Note |
 |---|---|---|---|---|---|
 | `vol_db` | float | −60 … 0 dB, step 0.5 | 0 | `vol N` (0..100 %: `vol_db = 20·log10(N/100)`, 0 = −60 = silence) | digital scale before the PCM5102A (U1 only) |
-| `hw_db` | int | 0 … 40 dB | 18 (`U1_MIC_GAIN_DB_DEFAULT`) | `hw N` | digital gain of the MEMS samples (U1 only) |
+| `hw_db` | int | 0 … 40 dB | 0 (`U1_MIC_GAIN_DB_DEFAULT`, was 18; goal 003) | `hw N` | digital gain of the MEMS samples (U1 only) |
 | `agc` | switch | 0/1 | 1 | `agc on\|off` | call AGC toward the headphones (goal 113) |
 | `mute` | switch, nosave | 0/1 | 0 | `mute on\|off\|toggle`, key | a boot always starts with the mic on |
+| `ul_on` | switch | 0/1 | 1 | — | mic path of goal 003 (`main/ul_gain.c`); 0 = old HPF 80 Hz + `mic_gain` x N with a clip |
+| `ul_hpf_hz` | float | 0 … 400 Hz, step 10 | 100 | — | 2nd-order high-pass of the mic (0 = off): DC, rumble, 48 Hz −13 dB |
+| `ul_agc` | switch | 0/1 | 1 | — | AGC toward the phone (a second `call_agc.c`); 0 = fixed `ul_gain_db` |
+| `ul_target_db` | float | −30 … −12 dBFS, step 0.5 | −22.5 | — | speech level sent (window −20…−24 of goal 003) |
+| `ul_gain_db` | float | −12 … 30 dB, step 0.5 | 10 | — | starting AGC gain / the fixed gain |
+| `ul_max_db` / `ul_min_db` | float | 0 … 30 / −30 … 0 dB | 18 / −12 | — | AGC range |
+| `ul_lim_db` | float | −12 … −1 dBFS, step 0.5 | −2 | — | ceiling of every sample sent (look-ahead guard: nothing clips) |
+| `ul_test_db` | float, nosave | −60 … 0 dBFS | 0 (off) | — | test source in place of the mic (noise bursts at 0/−6/−3/−9 dB) for the bench without a call |
 
 The old commands answer as before (`volume = N`, `hw_gain = N dB`, `agc=...`, `mute=...`) and go through the registry,
 so `p list` always shows what is in use.
@@ -98,3 +106,10 @@ seq (the board answers from its copy and does not run it twice).
 `calib.json` (written by the PC calibration of goals 003–005): `{"params": {"vol_db": -6, "hw_db": 18, ...}}` or the
 same names at the top level; non-number keys are ignored, names the board does not have are listed and skipped.
 `hp_tune.py defaults calib.json --save` applies and saves them.
+
+## Mic path toward the phone (goal 003)
+
+`main/ul_gain.c` (plain C) + `main/ul_gain_ctl.c` (knobs, log line `UL in=.. out=.. sp=.. pk=in/out g=.. lvl=.. fl=..
+spf=.. lim=.. clips=..` every 3 s, command `ula [reset]`). PC: `tools/bench/ulgain.py` mirrors it sample for sample
+(`python ulgain.py <wav> [--hw DB] [--set ul_target_db=-22] [--msbc]`), DLL `tools/ota_test/build_ulgain.cmd`, tests
+`run_tests.py --only ul_gain`. Calibration: `tools/bench/calib/ul_gain.json` (`hp_tune.py defaults ... --save`).
