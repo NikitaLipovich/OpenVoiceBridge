@@ -19,3 +19,7 @@ CONFIG_BT_AVRCP_ENABLED=n
 CONFIG_BT_GOEPC_ENABLED=n
 CONFIG_BT_ACL_CONNECTIONS=2
 CONFIG_BT_BLE_DYNAMIC_ENV_MEMORY=y
+
+# u1-audio-fix 004 #003 (supervisor 2026-12-14): a core whose idle task has not run for 5 s (an audio task eating it)
+# panics and reboots (panic record, PSRAM guard as usual) instead of hanging silently in the field
+CONFIG_ESP_TASK_WDT_PANIC=y
