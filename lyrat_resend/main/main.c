@@ -1082,6 +1082,62 @@ static void tone_fill(int16_t *out, size_t n, bool restart, int mode)
 }
 
 // ---------------------------------------------------------------------------
+// tap test (u1-audio-fix 001): a call without a call. With SCO idle, every 7.5 ms one frame of a speech-like synthetic
+// signal goes to the headphones (the call line the S3 hears) and one frame of the microphone is coded to mSBC and
+// copied to senttap, as the SCO path does: the streams to the PC carry the load of a call while nobody calls (R1).
+// It stops by itself after its time, at "tap test off" and as soon as a real SCO channel opens.
+// ---------------------------------------------------------------------------
+
+#define TT_FRAME_US       7500
+#define TT_LEVEL          1000.0f    // about -30 dBFS: audible in the headphones, not loud
+static volatile int64_t s_tt_until_us;         // 0: off
+static volatile uint32_t s_tt_frames, s_tt_mic_short;
+
+// Noise through a low-pass, in syllables of 4 Hz with a pause every fourth: changes like a voice, never a pure tone.
+static void tt_fill(int16_t *out, size_t n)
+{
+    static uint32_t lcg = 12345, t;
+    static float lp;
+    for (size_t i = 0; i < n; i++, t++) {
+        lcg = lcg * 1664525u + 1013904223u;
+        float w = (float)(int32_t)lcg * (1.0f / 2147483648.0f);
+        lp += 0.25f * (w - lp);
+        float env = sinf((float)(t % 4000u) * ((float)M_PI / 4000.0f));
+        if ((t / 4000u) % 4u == 3u) env = 0.0f;
+        out[i] = (int16_t)(TT_LEVEL * 4.0f * lp * env);
+    }
+}
+
+static void tap_test_task(void *arg)
+{
+    static int16_t pcm[MSBC_PCM_SAMPLES];
+    static uint8_t frame[MSBC_FRAME_BYTES];
+    for (;;) {
+        while (!s_tt_until_us) vTaskDelay(pdMS_TO_TICKS(50));
+        msbc_codec_reset();
+        mic_ring_flush();
+        s_st_sco++;                     // a new channel for the PC's placement of senttap
+        int64_t start = esp_timer_get_time();
+        uint32_t done = 0;
+        ESP_LOGI(TAG, "tap test on");
+        while (s_tt_until_us && !s_sco_active) {
+            int64_t now = esp_timer_get_time();
+            if (now >= s_tt_until_us) break;
+            uint32_t due = (uint32_t)((now - start) / TT_FRAME_US);
+            for (; done < due; done++) {
+                tt_fill(pcm, MSBC_PCM_SAMPLES);
+                call_ring_send(pcm, MSBC_PCM_SAMPLES);
+                if (!msbc_frame_out(frame)) s_tt_mic_short++;
+                s_tt_frames++;
+            }
+            vTaskDelay(pdMS_TO_TICKS(2));
+        }
+        s_tt_until_us = 0;
+        ESP_LOGI(TAG, "tap test off after %" PRIu32 " frames (sco=%d)", done, s_sco_active ? 1 : 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // i2s_tx_task: BT call audio → ES8388 DAC (headphones)
 //   + soft limiter (toggleable)
 //   + AEC reference feed
@@ -2103,6 +2159,7 @@ static void print_help(void)
     CMD_OUT("  esco [0|PKT LAT RTX] — eSCO answer to the phone from the next link, 0 as the stack; read the settled one");
     CMD_OUT("  cpu    — load of every task since the last call");
     CMD_OUT("  ustat  — counters of the control UART to the S3");
+    CMD_OUT("  tap test [S]|off — without SCO: synthetic call to the headphones and mic frames to senttap, S s (300)");
     CMD_OUT("  senttap on [S]|off — copy of the mSBC frames to the phone up that UART to the PC (UDP 5009), S s (600)");
     CMD_OUT("  ubaud N — baud rate of that UART, for the line check");
     CMD_OUT("  ugarb N — N bytes of noise onto that UART, for the test of the S3's parser");
@@ -2517,6 +2574,24 @@ static void process_cmd(char *line)
             mm_command(&view, a, text, sizeof(text));
         }
         CMD_OUT("%s", text);
+    } else if (strncmp(line, "tap test", 8) == 0) {
+        // u1-audio-fix 001: a call's load on the streams without a call; refused during SCO
+        const char *a = line + 8;
+        while (*a == ' ') a++;
+        if (strcmp(a, "off") == 0) {
+            s_tt_until_us = 0;
+        } else if (s_sco_active) {
+            CMD_OUT("tap test refused: SCO active");
+            return;
+        } else if (*a == 0 || (*a >= '0' && *a <= '9')) {
+            int sec = atoi(a);
+            if (sec <= 0) sec = 300;
+            if (sec > 3600) sec = 3600;
+            s_tt_until_us = esp_timer_get_time() + (int64_t)sec * 1000000;
+        }
+        int64_t left = s_tt_until_us ? (s_tt_until_us - esp_timer_get_time()) / 1000000 : 0;
+        CMD_OUT("tap test on=%d left_s=%d frames=%" PRIu32 " mic_short=%" PRIu32 " sco=%d", s_tt_until_us ? 1 : 0,
+                (int)(left > 0 ? left : 0), s_tt_frames, s_tt_mic_short, s_sco_active ? 1 : 0);
     } else if (strcmp(cmd, "senttap") == 0) {
         // Goal 112: copy of the mSBC frames to the phone, to the PC through the S3 (UDP 5009); `on [S]` for S seconds
         const char *a = line + 7;
@@ -3130,6 +3205,7 @@ void app_main(void)
     s_agc_reset_req = 0;
     xTaskCreatePinnedToCore(i2s_tx_task,       "i2s_tx",    4096, NULL, 15, NULL, 1);
     xTaskCreatePinnedToCore(mic_rx_task,        "mic_rx",    8192, NULL, 14, NULL, 1);
+    xTaskCreatePinnedToCore(tap_test_task,      "tap_test",  4096, NULL,  6, NULL, 1);
     xTaskCreatePinnedToCore(console_task,       "console",   4096, NULL,  5, NULL, 1);
     if (MM_KEY_PIN >= 0) xTaskCreatePinnedToCore(mic_key_task, "mic_key", 2560, NULL, 3, NULL, 1);
     s_init_done = true;
