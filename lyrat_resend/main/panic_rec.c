@@ -12,6 +12,7 @@
 // starts and keeps .rtc_slow_reserved at 0x50001FE8; this record must lie between (tools/bench/panic_report.py rtc-check
 // compares the two ELFs).
 #include "panic_rec.h"
+#include "psram_guard.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -80,10 +81,14 @@ typedef struct {
     uint8_t updater_gap[UPDATER_RTC_GAP];
     boot_count_t boot;
     panic_rec_t rec;
+    psram_guard_rtc_t psram;          // the PSRAM start guard (psram_guard.c, plan u1-stand-fix goal 003)
 } rtc_keep_t;
 RTC_NOINIT_ATTR rtc_keep_t s_panic_keep;    // not static: panic_report.py rtc-check finds it in the ELF
 #define s_panic_rec  (s_panic_keep.rec)
 #define s_boot_count (s_panic_keep.boot)
+
+// Before app_main too: the guard wraps the PSRAM init of the IDF start-up.
+volatile psram_guard_rtc_t *IRAM_ATTR panic_rec_psram_slot(void) { return &s_panic_keep.psram; }
 static DRAM_ATTR volatile uint32_t s_stage;
 static DRAM_ATTR uint8_t s_elf[8];
 static DRAM_ATTR uint32_t s_boot_no;

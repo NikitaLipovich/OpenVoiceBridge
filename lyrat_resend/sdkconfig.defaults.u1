@@ -6,6 +6,12 @@
 # 80/80 MHz, no errors); the PSRAM fault of u1-panic happened on the bench only. The PSRAM settings come from
 # sdkconfig.defaults.esp32 (quad, 40 MHz). The code still builds without PSRAM (CONFIG_SPIRAM=n here): one WebRTC noise
 # handle instead of three (voice_ns.c), half the log ring, 6 I2S DMA buffers.
+# PSRAM start guard (plan u1-stand-fix, goal 003, docs/PSRAM_GUARD.md): a start that crashed inside the PSRAM init
+# (the bench fault of u1-panic) makes the next starts run without PSRAM instead of crashing again. The start may go on
+# without PSRAM only with IGNORE_NOTFOUND, which needs .bss out of PSRAM (EXT_RAM_BSS_ATTR buffers go to internal RAM,
+# as in the build without PSRAM). Remove these two lines to build without the guard.
+CONFIG_SPIRAM_IGNORE_NOTFOUND=y
+CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=n
 # Not used by main/: their control blocks only take RAM. A2DP stays: the mSBC codec uses its SBC code.
 CONFIG_BT_BLE_ENABLED=n
 CONFIG_BT_HFP_AG_ENABLE=n

@@ -64,6 +64,7 @@
 #include "ctl_frame.h"
 #include "lyrat_link.h"
 #include "panic_rec.h"
+#include "psram_guard.h"
 #include "esp_attr.h"
 #include "esp_heap_caps.h"
 
@@ -2212,6 +2213,27 @@ static void panic_cmd(const char *line)
     }
 }
 
+// Plan u1-stand-fix goal 003 (docs/PSRAM_GUARD.md): "psram" shows how the PSRAM came up at this start; "psram fail" /
+// "psram crash" restart into a start whose PSRAM init returns an error / aborts right after the init (as on the bench);
+// "psram retry" restarts and lets the PSRAM be tried again after a crash made the starts go without it.
+static void psram_cmd(const char *line)
+{
+    char sub[8] = {0};
+    char text[200];
+    sscanf(line, "%*s %7s", sub);
+    if (sub[0] && !psram_guard_arm(sub)) {
+        s_cmd_unknown = true;
+        CMD_OUT("psram: '%s'? psram | psram fail | psram crash | psram retry (needs the guard build)", sub);
+        return;
+    }
+    psram_guard_format(text, sizeof(text));
+    CMD_OUT("%s", text);
+    if (sub[0]) {
+        CMD_OUT("psram %s armed, reboot in %d ms", sub, REBOOT_DELAY_MS);
+        reboot_later();
+    }
+}
+
 static void process_cmd(char *line)
 {
     // Trim trailing whitespace/newline
@@ -2392,6 +2414,8 @@ static void process_cmd(char *line)
         cmd_upd(line);
     } else if (strcmp(cmd, "panic") == 0) {
         panic_cmd(line);
+    } else if (strcmp(cmd, "psram") == 0) {
+        psram_cmd(line);
     } else if (strcmp(cmd, "ota") == 0) {
         char text[300];
         lyrat_ota_status(text, sizeof(text));
@@ -2933,11 +2957,13 @@ void app_main(void)
     brownout_hal_config(&bod);
 #endif
     panic_rec_boot();                          // goal u1-panic/001: count the start, check the record of a panic
+    psram_guard_confirm();                     // plan u1-stand-fix goal 003: the start got from the PSRAM init here
     lyrat_log_init((uint16_t)esp_random());    // from here every log line also waits in the ring for the PC
     esp_reset_reason_t reset_reason = esp_reset_reason();
     ESP_LOGI(TAG, "BOOT reset_reason=%s code=%d boots=%" PRIu32 " panic_rec=%d", reset_reason_name(reset_reason),
              (int)reset_reason, panic_rec_boots(), panic_rec_valid() + panic_rec_pending());
     log_boot_straps();
+    psram_guard_log();
 
     // Goal u1-panic/001: the control UART first of all, so a record of the last panic (and the log of this start up to
     // a new one) reaches the PC through the S3; until s_init_done it runs only "panic".

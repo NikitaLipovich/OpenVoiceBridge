@@ -51,11 +51,20 @@ class U1Config(unittest.TestCase):
 
     def test_psram_switches_see_sdkconfig(self):
         # "#if CONFIG_SPIRAM" without sdkconfig.h is silently 0: the PSRAM build would shrink too.
-        for name in ("voice_ns.c", "u1_audio.c", "lyrat_dbglog.c"):
-            src = read(MAIN / name)
+        for name in ("lyrat_dbglog.c", "psram_guard.h"):
+            src = strip_comments(read(MAIN / name))
             self.assertIn("CONFIG_SPIRAM", src, name)
             self.assertIn('#include "sdkconfig.h"', src, name)
             self.assertLess(src.index('#include "sdkconfig.h"'), src.index("CONFIG_SPIRAM"), name)
+
+    def test_ram_trims_follow_the_psram_at_run_time(self):
+        # Plan u1-stand-fix goal 003: a build with PSRAM may start without it (psram_guard.h), so the trims of the
+        # build without PSRAM are chosen at run time by psram_present().
+        for name in ("voice_ns.c", "u1_audio.c", "lyrat_dbglog.c"):
+            src = strip_comments(read(MAIN / name))
+            self.assertIn('#include "psram_guard.h"', src, name)
+            self.assertIn("psram_present()", src, name)
+        self.assertRegex(strip_comments(read(MAIN / "u1_audio.c")), r"dma_desc_num = psram_present\(\) \? 8 : 6;")
 
 
 class LazyNoiseHandle(unittest.TestCase):
@@ -64,7 +73,8 @@ class LazyNoiseHandle(unittest.TestCase):
         self.code = strip_comments(self.src)
 
     def test_lazy_only_without_psram(self):
-        self.assertRegex(self.code, r"#if CONFIG_SPIRAM\s+#define VNS_LAZY 0\s+#else\s+#define VNS_LAZY 1\s+#endif")
+        self.assertRegex(self.code, r"#define VNS_LAZY \(!psram_present\(\)\)")
+        self.assertNotIn("#if VNS_LAZY", self.code, "VNS_LAZY is a run-time value now")
 
     def test_create_checks_free_ram_first(self):
         # ns_pro_create() wrote through NULL when RAM was short (StoreProhibited in WebRtcNs_set_policy_core).

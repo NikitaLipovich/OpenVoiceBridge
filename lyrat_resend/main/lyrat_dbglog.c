@@ -14,17 +14,31 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "lyrat_link.h"
+#include "psram_guard.h"
+#include "esp_heap_caps.h"
 
-#if CONFIG_SPIRAM
-#define LOG_LINES     96
+#define LOG_LINES_PSRAM    96
+#define LOG_LINES_INTERNAL 48   // goal u1-panic/002: without PSRAM the ring is in internal RAM, half of it is enough
+#if CONFIG_SPIRAM && CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY
+#define LOG_LINES     LOG_LINES_PSRAM
+#define LOG_RING_HEAP 0
+#elif CONFIG_SPIRAM
+// Plan u1-stand-fix goal 003: .bss stays out of PSRAM (the start may go on without it, psram_guard.h), so the ring
+// comes from the heap at lyrat_log_init: in PSRAM when it came up, else the internal size.
+#define LOG_RING_HEAP 1
 #else
-#define LOG_LINES     48    // goal u1-panic/002: without PSRAM the ring is in internal RAM, half of it is enough
+#define LOG_LINES     LOG_LINES_INTERNAL
+#define LOG_RING_HEAP 0
 #endif
 #define LOG_RATE      2000        // bytes per second onto the UART
 #define LOG_BURST     1024
 #define LOG_FRAME     600         // payload of one frame at most
 
+#if LOG_RING_HEAP
+static dbg_slot_t s_slot_last;        // one slot if no ring can be allocated at all (never seen; costs 180 bytes)
+#else
 static EXT_RAM_BSS_ATTR dbg_slot_t s_slots[LOG_LINES];
+#endif
 static dbg_ring_t s_ring;
 static volatile bool s_on;
 static volatile uint8_t s_level = 0xFF;
@@ -35,7 +49,24 @@ static uint32_t s_frames, s_bytes;
 
 void lyrat_log_init(uint16_t boot_id)
 {
+#if LOG_RING_HEAP
+    uint32_t lines = LOG_LINES_PSRAM;
+    dbg_slot_t *slots = psram_present() ? heap_caps_calloc(lines, sizeof(dbg_slot_t), MALLOC_CAP_SPIRAM) : NULL;
+    // Internal RAM: the size of the build without PSRAM, smaller if short (no static reserve: RAM is tight then).
+    if (!slots) {
+        for (lines = LOG_LINES_INTERNAL; lines >= 6; lines /= 2) {
+            slots = heap_caps_calloc(lines, sizeof(dbg_slot_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+            if (slots) break;
+        }
+    }
+    if (!slots) {
+        lines = 1;
+        slots = &s_slot_last;
+    }
+    dbg_ring_init(&s_ring, slots, lines, DBG_BOARD_LYRAT, boot_id);
+#else
     dbg_ring_init(&s_ring, s_slots, LOG_LINES, DBG_BOARD_LYRAT, boot_id);
+#endif
     dbg_log_install(&s_ring);
 }
 
@@ -72,8 +103,8 @@ void lyrat_log_drain(void)
 
 size_t lyrat_log_status(char *out, size_t cap)
 {
-    int n = snprintf(out, cap, "log on=%d level=%d pending=%lu lost=%lu sent=%lu frames=%lu bytes=%lu", s_on,
-                     s_level == 0xFF ? -1 : s_level, (unsigned long)dbg_ring_pending(&s_ring),
+    int n = snprintf(out, cap, "log on=%d level=%d lines=%lu pending=%lu lost=%lu sent=%lu frames=%lu bytes=%lu", s_on,
+                     s_level == 0xFF ? -1 : s_level, (unsigned long)s_ring.n, (unsigned long)dbg_ring_pending(&s_ring),
                      (unsigned long)s_ring.lost, (unsigned long)s_ring.taken, (unsigned long)s_frames,
                      (unsigned long)s_bytes);
     return n > 0 ? (size_t)n : 0;

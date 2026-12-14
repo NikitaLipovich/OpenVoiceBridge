@@ -7,6 +7,7 @@
 #include "driver/i2s_std.h"
 #include "esp_log.h"
 #include "plat_pins.h"
+#include "psram_guard.h"
 #include "u1_pcm.h"
 
 static const char *TAG = "U1AUD";
@@ -22,13 +23,10 @@ static int32_t s_rx_words[U1_MAX_FRAMES * 2], s_tx_words[U1_MAX_FRAMES * 2];
 esp_err_t u1_audio_init(int frames_per_dma)
 {
     i2s_chan_config_t chan = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-#if CONFIG_SPIRAM
-    chan.dma_desc_num = 8;
-#else
     // Goal u1-panic/002: without PSRAM the 2 x 8 DMA buffers (30 KB) left too little RAM; 6 x 15 ms per direction
-    // still covers a late task and plays 30 ms less of old sound to the DAC.
-    chan.dma_desc_num = 6;
-#endif
+    // still covers a late task and plays 30 ms less of old sound to the DAC. At run time (plan u1-stand-fix goal 003):
+    // a build with PSRAM may start without it (psram_guard.h).
+    chan.dma_desc_num = psram_present() ? 8 : 6;
     chan.dma_frame_num = frames_per_dma;
     chan.auto_clear = true;            // a late writer gives the DAC silence, not old sound in a loop
     esp_err_t err = i2s_new_channel(&chan, &s_tx, &s_rx);

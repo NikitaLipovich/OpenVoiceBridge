@@ -3,5 +3,10 @@
   "what": "U1 without PSRAM (goal u1-panic/002): sdkconfig.defaults.u1 + CMake hook, lazy WebRTC handle and its RAM guard, RAM trims",
   "cmd": ["python", "-m", "unittest", "-v", "test_u1_nopsram"],
   "cwd": "lyrat_resend/tools/tests",
+  "timeout": 120},
+ {"name": "psram_guard",
+  "what": "U1 PSRAM start guard (plan u1-stand-fix goal 003): IGNORE_NOTFOUND defaults, wrap of esp_psram_impl_enable, RTC state, confirm in app_main, console tests",
+  "cmd": ["python", "-m", "unittest", "-v", "test_psram_guard"],
+  "cwd": "lyrat_resend/tools/tests",
   "timeout": 120}
 ]

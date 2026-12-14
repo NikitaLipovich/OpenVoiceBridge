@@ -16,6 +16,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
+#include "psram_guard.h"
 #include "spectral_ns.h"
 
 #ifdef BENCH_NS_AFE
@@ -50,11 +51,8 @@ static ns_handle_t s_web[VNS_COUNT];
 // Goal u1-panic/002: without PSRAM a WebRTC handle (~42 KB) lives in internal RAM, and three of them do not leave
 // room for I2S and Bluetooth. Then only the handle of the current mode exists: the command task creates the next one
 // (commands run one at a time), the mic task frees the old one when it switches. With PSRAM all three stay.
-#if CONFIG_SPIRAM
-#define VNS_LAZY 0
-#else
-#define VNS_LAZY 1
-#endif
+// Decided at run time (plan u1-stand-fix goal 003): a build with PSRAM may start without it (psram_guard.h).
+#define VNS_LAZY (!psram_present())
 static const int s_web_level[VNS_COUNT] = {[VNS_WEB0] = 0, [VNS_WEB1] = 1, [VNS_WEB2] = 2};
 
 static bool is_web_pro(int mode) { return mode == VNS_WEB0 || mode == VNS_WEB1 || mode == VNS_WEB2; }
@@ -365,14 +363,14 @@ const char *voice_ns_names(void)
 
 void voice_ns_request(int mode)
 {
-#if VNS_LAZY
-    if (mode < 0 || mode >= VNS_COUNT) return;
-    if (s_req != s_cur) {
-        ESP_LOGW(TAG, "ns=%s refused: a switch is still in progress", s_names[mode]);
-        return;
+    if (VNS_LAZY) {
+        if (mode < 0 || mode >= VNS_COUNT) return;
+        if (s_req != s_cur) {
+            ESP_LOGW(TAG, "ns=%s refused: a switch is still in progress", s_names[mode]);
+            return;
+        }
+        if (is_web_pro(mode) && mode != s_cur && !s_web[mode]) s_web[mode] = web_create(mode);
     }
-    if (is_web_pro(mode) && mode != s_cur && !s_web[mode]) s_web[mode] = web_create(mode);
-#endif
     if (mode_available(mode)) s_req = mode;
 }
 
