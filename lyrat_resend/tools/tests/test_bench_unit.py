@@ -214,7 +214,7 @@ class BtlossModes(unittest.TestCase):    # goal 098
 
 class Imports(unittest.TestCase):
     MODULES = ("agc", "api_check", "audio_check", "hp_tune", "bench", "bench_events", "benchd", "benchd_client", "benchlib", "btlog", "call_check", "call_listen", "call_quality", "call_record", "call_stream", "console", "first_flash", "fw", "gen_bench_ui",
-               "hfp_states", "msbc", "ota", "owner_check", "owner_common", "pc_link", "phone", "phone_compare", "phone_mic", "round", "s3", "s3_direct", "s3_uart", "sent_tap", "serial_watch", "tap_check", "tone_blocks", "udp_record",
+               "hfp_states", "msbc", "ota", "owner_check", "owner_common", "pc_link", "phone", "phone_compare", "phone_mic", "round", "s3", "s3_direct", "s3_uart", "panic_report", "sent_tap", "serial_watch", "stage_check", "tap_check", "tone_blocks", "udp_record", "usb_boots",
                "udplog", "voice_check")
 
     def test_every_bench_module_loads(self):

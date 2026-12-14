@@ -1,0 +1,7 @@
+[
+ {"name": "stage_check",
+  "what": "stage_check.py (goal u1-stand-fix/002): U1 starts from its log vs the firmware's lines, stage PASS/FAIL, dry run on saved logs, watch on a replayed log",
+  "cmd": ["python", "-m", "unittest", "-v", "test_stage_check"],
+  "cwd": "lyrat_resend/tools/tests",
+  "timeout": 180}
+]
