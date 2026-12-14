@@ -2041,7 +2041,7 @@ static void print_help(void)
     CMD_OUT("  ugarb N — N bytes of noise onto that UART, for the test of the S3's parser");
     CMD_OUT("  ota    — running image, its state, the receiver of new firmware");
     CMD_OUT("  ulog   — the log ring for the PC: listener, level, lines dropped");
-    CMD_OUT("  panic  — record of the last panic (panic ack | panic clear), docs/PANIC.md");
+    CMD_OUT("  panic  — record of the last panic (panic ack | panic clear | panic test = abort), docs/PANIC.md");
     CMD_OUT("  bpow [N] — BR/EDR transmit power: no N reads, 0..7 fixes one level (0 -12 dBm, 7 +9 dBm), 8 build default");
     CMD_OUT("  bod    — supply watch: dips under about 2.80 V since start, no reset");
     CMD_OUT("  reboot [1] — restart in 1 s; refused during SCO unless 1");
@@ -2192,9 +2192,13 @@ static void panic_cmd(const char *line)
         panic_rec_mark_reported();
         s_panic_acked = true;
         CMD_OUT("panic acked valid=%d", panic_rec_valid());
+    } else if (strcmp(sub, "test") == 0) {
+        // A real panic on purpose, to check the record end to end (docs/PANIC.md); no reply comes back.
+        ESP_LOGE(TAG, "panic test: abort() now");
+        abort();
     } else if (sub[0]) {
         s_cmd_unknown = true;
-        CMD_OUT("panic: '%s'? panic | panic ack | panic clear", sub);
+        CMD_OUT("panic: '%s'? panic | panic ack | panic clear | panic test", sub);
     } else {
         char lines[PANIC_REC_LINES][PANIC_REC_LINE_MAX];
         int n = panic_rec_format(lines);

@@ -37,6 +37,7 @@ power-on). The backtrace PCs are already moved back to the call instruction (`es
 - `panic` — the record (the five lines) or `PANIC_REC none boots=N`.
 - `panic ack` — mark it delivered; ends the wait at the start.
 - `panic clear` — erase it.
+- `panic test` — `abort()` on purpose: a real panic to check the record end to end (no reply comes back).
 
 ## On the PC
 
