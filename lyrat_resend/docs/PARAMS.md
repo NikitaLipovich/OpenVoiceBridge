@@ -51,7 +51,10 @@ an echo canceller with the signal given to the DAC as its reference (partitioned
 paths and a double-talk hold), a broadband residual-echo gain and a howl detector with up to 4 notches. `eca` prints
 ERLE, leak, two-path/double-talk counts, reference re-syncs, howls and notches (`f/depth`), the time per frame
 (`us_avg`, `us_max`, `cpu_pct` of a 15 ms frame) and the energy per 7.5 ms partition of the filter (`fgE=`: where the
-echo sits, to set `ec_delay_ms`); `eca reset` clears the filter and the notches.
+echo sits, to set `ec_delay_ms`), `deg=` the CPU degradation level; `eca reset` clears the filter, the notches and the level.
+CPU budget: half a frame (7.5 ms, mean of 64 frames, or 3 frames in a row over 15 ms); over it the stage steps down by
+itself - AEC partitions halved three times, then the AEC bypassed, then everything bypassed (log `EC over budget`) -
+and stays there until `eca reset` or an `ec_*` change.
 
 | Name | Type | Range | Default | What |
 |---|---|---|---|---|

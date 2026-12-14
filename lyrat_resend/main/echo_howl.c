@@ -5,6 +5,14 @@
 #include <math.h>
 #include <string.h>
 
+#ifdef ESP_PLATFORM
+// On the board the FFT is esp-dsp's (assembler for the ESP32, table shared with spectral_ns.c, 512 points) on an
+// interleaved buffer in internal RAM; the PC keeps the plain radix-2 below. Same transform, float rounding apart.
+#include "dsps_fft2r.h"
+#include "esp_attr.h"
+static DRAM_ATTR float s_cx[2 * EH_HN] __attribute__((aligned(16)));
+#endif
+
 #define PI_F            3.14159265358979f
 #define MIN_LEAK        0.005f
 #define SPEC_AVG        ((float)EH_B / EH_FS)           // per-bin power smoothing of the leak estimate
@@ -38,6 +46,16 @@ static void clamp_cfg(eh_cfg_t *c)
 
 static void fft(const echo_howl_t *h, float *re, float *im, int n, int inv)
 {
+#ifdef ESP_PLATFORM
+    (void)h;
+    float sg = inv ? -1.0f : 1.0f;      // inverse (unscaled) = conj(FFT(conj(x)))
+    for (int i = 0; i < n; i++) { s_cx[2 * i] = re[i]; s_cx[2 * i + 1] = sg * im[i]; }
+    dsps_fft2r_fc32(s_cx, n);
+    dsps_bit_rev_fc32(s_cx, n);
+    float sc = inv ? 1.0f : 1.0f / (float)n;
+    for (int i = 0; i < n; i++) { re[i] = sc * s_cx[2 * i]; im[i] = sg * sc * s_cx[2 * i + 1]; }
+    return;
+#endif
     for (int i = 1, j = 0; i < n; i++) {
         int bit = n >> 1;
         for (; j & bit; bit >>= 1) j ^= bit;
@@ -154,6 +172,9 @@ void eh_init(echo_howl_t *h, const eh_cfg_t *c)
         h->sinT[k] = sinf(2.0f * PI_F * (float)k / EH_HN);
     }
     for (int i = 0; i < EH_HN; i++) h->hann[i] = 0.5f - 0.5f * cosf(2.0f * PI_F * (float)i / EH_HN);
+#ifdef ESP_PLATFORM
+    dsps_fft2r_init_fc32(NULL, EH_HN);      // a no-op when spectral_ns.c did it first (its table is 512 too)
+#endif
     eh_reset_aec(h);
     h->cand_bin = -1;
 }

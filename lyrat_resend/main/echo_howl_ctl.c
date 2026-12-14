@@ -30,6 +30,21 @@ static int16_t s_ref[EH_MAX_FRAME];
 static int16_t s_mono[EH_MAX_FRAME];
 // time per frame, since the last "eca" and since start
 static volatile uint32_t s_t_sum, s_t_max, s_t_n, s_t_max_all;
+// budget guard (owned by mic_rx_task; read by the console)
+static volatile int s_deg;
+static uint32_t s_win_sum, s_win_n;
+static int s_hard_run;
+static volatile uint32_t s_deg_events;
+
+// The settings in effect at degradation level d (from what the registry asks for).
+static eh_cfg_t degraded(const eh_cfg_t *want, int d)
+{
+    eh_cfg_t c = *want;
+    for (int i = 0; i < d && i < 3; i++) c.parts = c.parts > 1 ? c.parts / 2 : 1;
+    if (d >= 4) c.aec_on = 0;
+    if (d >= 5) c.howl_on = 0;
+    return c;
+}
 
 #define APPLY_F(fn, field)          \
     static float fn(float v)        \
@@ -112,6 +127,9 @@ void echo_howl_run(int16_t *buf, size_t n)
     if (s_reset_req) {
         s_reset_req = 0;
         s_seen = gen;
+        s_deg = 0;
+        s_win_sum = s_win_n = 0;
+        s_hard_run = 0;
         eh_cfg_t c = s_cfg;
         portENTER_CRITICAL(&s_mux);
         uint32_t wr = s_eh->wr;
@@ -120,9 +138,13 @@ void echo_howl_run(int16_t *buf, size_t n)
         s_eh->wr = s_eh->wr_seen = wr;
     } else if (gen != s_seen) {
         s_seen = gen;
+        s_deg = 0;              // a new setting: a new try at full strength
+        s_win_sum = s_win_n = 0;
+        s_hard_run = 0;
         eh_cfg_t c = s_cfg;
         eh_apply(s_eh, &c);
     }
+    if (s_deg >= EC_DEG_MAX) return;    // bypassed: nothing to take or process
     portENTER_CRITICAL(&s_mux);
     int64_t since = t0 - s_last_write_us;
     int ahead = since > 0 ? (int)(since * EH_FS / 1000000) : 0;
@@ -134,11 +156,27 @@ void echo_howl_run(int16_t *buf, size_t n)
     s_t_n++;
     if (dt > s_t_max) s_t_max = dt;
     if (dt > s_t_max_all) s_t_max_all = dt;
+    // budget guard
+    s_win_sum += dt;
+    s_win_n++;
+    s_hard_run = dt > 2 * EC_BUDGET_US ? s_hard_run + 1 : 0;
+    int over = s_hard_run >= EC_BUDGET_HARD || (s_win_n >= EC_BUDGET_WIN && s_win_sum / s_win_n > EC_BUDGET_US);
+    if (s_win_n >= EC_BUDGET_WIN) s_win_sum = s_win_n = 0;
+    if (over && s_deg < EC_DEG_MAX) {
+        s_deg++;
+        s_deg_events++;
+        s_hard_run = 0;
+        s_win_sum = s_win_n = 0;
+        eh_cfg_t want = s_cfg, c = degraded(&want, s_deg);
+        eh_apply(s_eh, &c);
+        ESP_LOGW(TAG, "EC over budget (frame %u us, budget %d us): level %d -> parts=%d aec=%d howl=%d", (unsigned)dt,
+                 EC_BUDGET_US, s_deg, c.parts, s_deg >= EC_DEG_MAX ? 0 : c.aec_on, s_deg >= EC_DEG_MAX ? 0 : c.howl_on);
+    }
     if (++frames % EC_LOG_FRAMES == 0) {
         const eh_stats_t *st = &s_eh->st;
-        ESP_LOGI(TAG, "EC erle=%.1f leak=%.3f res_g=%.2f adapted=%d fg=%u bgr=%u dt=%u div=%u rst=%u sync=%u under=%u "
+        ESP_LOGI(TAG, "EC deg=%d erle=%.1f leak=%.3f res_g=%.2f adapted=%d fg=%u bgr=%u dt=%u div=%u rst=%u sync=%u under=%u "
                       "howls=%u notches=%d us_max=%u",
-                 (double)eh_erle_db(s_eh), (double)s_eh->leak, (double)s_eh->res_g, s_eh->adapted,
+                 s_deg, (double)eh_erle_db(s_eh), (double)s_eh->leak, (double)s_eh->res_g, s_eh->adapted,
                  (unsigned)st->fg_updates, (unsigned)st->bg_resets, (unsigned)st->dt_blocks, (unsigned)st->diverged,
                  (unsigned)st->resets, (unsigned)st->resyncs, (unsigned)st->underruns, (unsigned)st->howls,
                  eh_notches(s_eh, NULL, NULL, EH_NOTCH_MAX), (unsigned)s_t_max_all);
@@ -172,7 +210,7 @@ bool echo_howl_cmd(const char *args, char *out, size_t cap)
                      "eca aec=%d delay_ms=%.0f parts=%d res_db=%.0f howl=%d frames=%u blocks=%u erle_db=%.1f leak=%.3f "
                      "res_g=%.2f adapted=%d fg_updates=%u bg_resets=%u dt_blocks=%u diverged=%u resets=%u resyncs=%u "
                      "underruns=%u howls=%u last_howl_hz=%.0f us_avg=%u us_max=%u us_max_all=%u cpu_pct=%.1f mem=%u %s "
-                     "notches=%d",
+                     "deg=%d deg_events=%u notches=%d",
                      s_eh->cfg.aec_on, (double)s_eh->cfg.delay_ms, s_eh->cfg.parts, (double)s_eh->cfg.res_db,
                      s_eh->cfg.howl_on, (unsigned)st->frames, (unsigned)st->blocks, (double)eh_erle_db(s_eh),
                      (double)s_eh->leak, (double)s_eh->res_g, s_eh->adapted, (unsigned)st->fg_updates,
@@ -180,7 +218,7 @@ bool echo_howl_cmd(const char *args, char *out, size_t cap)
                      (unsigned)st->resyncs, (unsigned)st->underruns, (unsigned)st->howls, (double)st->last_howl_hz,
                      (unsigned)(n ? sum / n : 0), (unsigned)mx, (unsigned)s_t_max_all,
                      n ? (double)sum / n / 15000.0 * 100.0 : 0.0, (unsigned)sizeof(echo_howl_t),
-                     s_in_psram ? "psram" : "internal", k);
+                     s_in_psram ? "psram" : "internal", s_deg, (unsigned)s_deg_events, k);
     for (int i = 0; i < k && w > 0 && (size_t)w < cap; i++)
         w += snprintf(out + w, cap - (size_t)w, " %.0f/%.0f", (double)f[i], (double)dp[i]);
     // where the echo sits: energy of each 7.5 ms partition of the foreground filter, dB (read racy, for a look only)
