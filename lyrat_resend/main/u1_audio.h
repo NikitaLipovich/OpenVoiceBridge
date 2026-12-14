@@ -9,7 +9,8 @@
 #include "esp_err.h"
 #include "u1_pcm.h"     // U1_VOL_DB_OFF
 
-#define U1_MIC_GAIN_DB_DEFAULT  18   // ICS-43434 -26 dBFS at 94 dB SPL: speech lands near the LyraT's level before mic_gain
+#define U1_MIC_GAIN_DB_DEFAULT  0    // the top 16 of the 24 bits as they are: never saturates; the gain toward the phone is
+                                     // the AGC of ul_gain.c (u1-audio-fix 003: 18 saturated 24 k samples of a call). Was 18.
 #define U1_VOL_DEFAULT          100
 
 esp_err_t u1_audio_init(int frames_per_dma);
@@ -25,4 +26,7 @@ float u1_audio_vol_db(void);           // the volume now in effect, dB (U1_VOL_D
 // Goal u1-audio-fix/005: true when the headphone path (hp_path_ctl.h) applies the volume with a ramp before its
 // limiter; u1_audio_write then writes the samples at unity.
 void u1_audio_vol_in_path(bool on);
+// Goal u1-audio-fix/005 incident 001: the I2S clock from the APLL (exact 1.024 MHz BCLK for the PLL of the PCM5102A)
+// or from PLL_F160M (fractional divider, the default). Changes at run time; returns the source now in use.
+bool u1_audio_set_apll(bool on);
 int u1_audio_mic_slot(void);           // slot the microphone was found in last: 0 left, 1 right

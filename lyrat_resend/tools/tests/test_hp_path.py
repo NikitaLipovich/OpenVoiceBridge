@@ -136,7 +136,7 @@ class HpPath(unittest.TestCase):
         self.assertTrue("hp_path_run(" in main, "main.c does not call hp_path_run()")
         ctl = (MAIN / "hp_path_ctl.c").read_text(encoding="utf-8")
         for name in ("hp_on", "hp_amp", "hp_ceil_nhpt", "hp_ceil_tda", "hp_dc_hz", "hp_lpf_hz", "hp_ramp_ms",
-                     "hp_fade_ms", "hp_rel_ms", "hp_dck", "hp_gate_db", "hp_gate_ms"):
+                     "hp_fade_ms", "hp_rel_ms", "hp_dck", "hp_gate_db", "hp_gate_ms", "hp_apll"):
             self.assertIn(f'"{name}"', ctl)
             self.assertLessEqual(len(name), 15)
         self.assertIn("u1_audio_vol_in_path", ctl)

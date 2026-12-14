@@ -6,6 +6,8 @@
 #include <stdlib.h>
 
 #include "driver/i2s_std.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "esp_log.h"
 #include "plat_pins.h"
 #include "psram_guard.h"
@@ -22,6 +24,10 @@ static volatile int s_gain_db = U1_MIC_GAIN_DB_DEFAULT, s_vol = U1_VOL_DEFAULT, 
 static volatile float s_vol_db;         // what u1_audio_set_vol_db() last put in effect
 static volatile bool s_vol_in_path;     // goal u1-audio-fix/005: hp_path applies the volume
 static int32_t s_rx_words[U1_MAX_FRAMES * 2], s_tx_words[U1_MAX_FRAMES * 2];
+// Goal u1-audio-fix/005 incident 001: the clock source can change at run time (u1_audio_set_apll). Reads and writes
+// each hold their own lock, so they never wait for each other; the change holds both.
+static SemaphoreHandle_t s_rx_lock, s_tx_lock;
+static volatile bool s_apll;
 
 esp_err_t u1_audio_init(int frames_per_dma)
 {
@@ -32,6 +38,8 @@ esp_err_t u1_audio_init(int frames_per_dma)
     chan.dma_desc_num = psram_present() ? 8 : 6;
     chan.dma_frame_num = frames_per_dma;
     chan.auto_clear = true;            // a late writer gives the DAC silence, not old sound in a loop
+    if (!s_rx_lock) s_rx_lock = xSemaphoreCreateMutex();
+    if (!s_tx_lock) s_tx_lock = xSemaphoreCreateMutex();
     esp_err_t err = i2s_new_channel(&chan, &s_tx, &s_rx);
     if (err != ESP_OK) return err;
 
@@ -63,10 +71,10 @@ bool u1_audio_read(int16_t *stereo, size_t frames)
 {
     if (!s_rx || frames > U1_MAX_FRAMES) return false;
     size_t got = 0;
-    if (i2s_channel_read(s_rx, s_rx_words, frames * 2 * sizeof(int32_t), &got, 1000) != ESP_OK ||
-        got != frames * 2 * sizeof(int32_t)) {
-        return false;
-    }
+    xSemaphoreTake(s_rx_lock, portMAX_DELAY);
+    esp_err_t err = i2s_channel_read(s_rx, s_rx_words, frames * 2 * sizeof(int32_t), &got, 1000);
+    xSemaphoreGive(s_rx_lock);
+    if (err != ESP_OK || got != frames * 2 * sizeof(int32_t)) return false;
     s_slot = u1_pcm_from_mic(s_rx_words, stereo, frames, s_gain_q8);
     return true;
 }
@@ -76,8 +84,10 @@ bool u1_audio_write(const int16_t *stereo, size_t frames)
     if (!s_tx || frames > U1_MAX_FRAMES) return false;
     u1_pcm_to_dac(stereo, s_tx_words, frames, s_vol_in_path ? 32767 : s_vol_q15);
     size_t done = 0;
-    return i2s_channel_write(s_tx, s_tx_words, frames * 2 * sizeof(int32_t), &done, 1000) == ESP_OK &&
-           done == frames * 2 * sizeof(int32_t);
+    xSemaphoreTake(s_tx_lock, portMAX_DELAY);
+    esp_err_t err = i2s_channel_write(s_tx, s_tx_words, frames * 2 * sizeof(int32_t), &done, 1000);
+    xSemaphoreGive(s_tx_lock);
+    return err == ESP_OK && done == frames * 2 * sizeof(int32_t);
 }
 
 int u1_audio_set_gain_db(int db)
@@ -111,6 +121,30 @@ float u1_audio_set_vol_db(float db)
 }
 
 float u1_audio_vol_db(void) { return s_vol_db; }
+
+bool u1_audio_set_apll(bool on)
+{
+    if (!s_tx || !s_rx || on == s_apll) return s_apll;
+    xSemaphoreTake(s_tx_lock, portMAX_DELAY);
+    xSemaphoreTake(s_rx_lock, portMAX_DELAY);
+    i2s_std_clk_config_t clk = I2S_STD_CLK_DEFAULT_CONFIG(U1_SAMPLE_RATE);
+    clk.clk_src = on ? I2S_CLK_SRC_APLL : I2S_CLK_SRC_DEFAULT;
+    esp_err_t e1 = i2s_channel_disable(s_tx), e2 = i2s_channel_disable(s_rx);
+    esp_err_t e3 = i2s_channel_reconfig_std_clock(s_tx, &clk), e4 = i2s_channel_reconfig_std_clock(s_rx, &clk);
+    if (e3 != ESP_OK || e4 != ESP_OK) {         // back to what worked
+        clk.clk_src = s_apll ? I2S_CLK_SRC_APLL : I2S_CLK_SRC_DEFAULT;
+        i2s_channel_reconfig_std_clock(s_tx, &clk);
+        i2s_channel_reconfig_std_clock(s_rx, &clk);
+    } else {
+        s_apll = on;
+    }
+    esp_err_t e5 = i2s_channel_enable(s_tx), e6 = i2s_channel_enable(s_rx);
+    xSemaphoreGive(s_rx_lock);
+    xSemaphoreGive(s_tx_lock);
+    ESP_LOGI(TAG, "I2S clock %s (%d Hz): disable %d/%d reconfig %d/%d enable %d/%d", s_apll ? "APLL" : "PLL_F160M",
+             U1_SAMPLE_RATE, e1, e2, e3, e4, e5, e6);
+    return s_apll;
+}
 
 void u1_audio_vol_in_path(bool on) { s_vol_in_path = on; }
 

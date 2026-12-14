@@ -40,6 +40,7 @@ static float ap_rel(float v) { s_cfg.rel_ms = v; return v; }
 static float ap_dck(float v) { s_cfg.dck = v != 0.0f; return s_cfg.dck; }
 static float ap_gate_db(float v) { s_cfg.gate_db = v; return v; }
 static float ap_gate_ms(float v) { s_cfg.gate_ms = v; return v; }
+static float ap_apll(float v) { return u1_audio_set_apll(v != 0.0f) ? 1.0f : 0.0f; }
 
 void hp_path_start(void)
 {
@@ -72,6 +73,9 @@ void hp_path_start(void)
                             .def = d.gate_db, .apply = ap_gate_db});
     tp_register(&(tp_def_t){.name = "hp_gate_ms", .type = TP_FLOAT, .min = 20, .max = 3000, .step = 20,
                             .def = d.gate_ms, .apply = ap_gate_ms});
+    // Incident 001: I2S clock source (0 PLL_F160M as before, 1 APLL); switched live for an A/B by ear
+    tp_register(&(tp_def_t){.name = "hp_apll", .type = TP_BOOL, .min = 0, .max = 1, .step = 1, .def = 0,
+                            .apply = ap_apll});
 }
 
 void hp_path_run(const int16_t *mono, int16_t *stereo, size_t n, bool first, size_t real)
@@ -105,11 +109,11 @@ bool hp_path_cmd(const char *args, char *out, size_t cap)
     }
     float ceil = s_cfg.ceil_db[s_cfg.amp == HP_AMP_TDA1308 ? HP_AMP_TDA1308 : HP_AMP_NHPT];
     snprintf(out, cap,
-             "hpa amp=%s ceil=%.1f on=%d vol=%.1f dc=%.0f lpf=%.0f ramp=%.0f fade=%.0f rel=%.0f dck=%d gate=%.0f/%.0f"
+             "hpa amp=%s ceil=%.1f on=%d vol=%.1f dc=%.0f lpf=%.0f ramp=%.0f fade=%.0f rel=%.0f dck=%d gate=%.0f/%.0f apll=%d"
              " | frames=%lu starts=%lu tails=%lu peak=%.1f lim=%lu gr_min=%.1f clamps=%lu spikes=%lu gated=%lu",
              amp_name(s_cfg.amp), (double)ceil, s_cfg.on, (double)u1_audio_vol_db(), (double)s_cfg.dc_hz,
              (double)s_cfg.lpf_hz, (double)s_cfg.ramp_ms, (double)s_cfg.fade_ms, (double)s_cfg.rel_ms, s_cfg.dck,
-             (double)s_cfg.gate_db, (double)s_cfg.gate_ms,
+             (double)s_cfg.gate_db, (double)s_cfg.gate_ms, (int)tp_value(tp_find("hp_apll")),
              (unsigned long)s_st.frames, (unsigned long)s_st.starts, (unsigned long)s_st.tails,
              (double)(20.0f * log10f(s_st.peak_out + 1e-9f)), (unsigned long)s_st.lim_samples,
              (double)(20.0f * log10f(s_st.min_gr)), (unsigned long)s_st.clamps, (unsigned long)s_st.spikes,
