@@ -13,6 +13,10 @@ Losses: down and up from the sequence numbers of the S3 (udp_record), senttap fr
 each must be under --max-loss percent. Also checked: the down line carries the test signal (not all zeros) and senttap
 brought at least 90 % of the frames its time asks for. --no-test leaves U1 alone (a real call, or nothing on the lines).
 
+The headphone gate of U1 (hp_gate_db, u1-audio-fix 005) closes below -60 dBFS and the test signal peaks at -66 dBFS, so
+for the test the gate is switched off (p set hp_gate_db -90, not saved) and set back to its old value afterwards
+(u1-audio-fix 006 #001); a firmware without the knob is left as it is.
+
 Output: DIR (default <bench runs>/stream_check/<stamp>) with call.wav, mic.wav, tap.json of udp_record, sent.bin,
 stream_check.json {verdict, seconds, down, up, senttap: {loss_pct, lost, ...}, board_status, tap_test} and the printed
 lines in output.txt. Exit code 0 PASS, 1 FAIL, 2 the S3 or U1 did not answer.
@@ -33,6 +37,8 @@ from udp_record import TapRecorder  # noqa: E402
 
 FRAME_S = 0.0075
 EXTRA_S = 30            # U1's timers run this much longer than the recording: they never stop first
+GATE = "hp_gate_db"
+GATE_OFF = -90          # HP_GATE_OFF of main/hp_path.h
 
 
 class Tee:
@@ -51,6 +57,18 @@ def nonzero_pct(path):
     return round(100.0 * np.count_nonzero(x) / len(x), 2) if len(x) else 0.0
 
 
+def gate_value(st):
+    """The board's hp_gate_db now, or None (no answer, or a firmware without it)."""
+    status, text = st.command("p get %s" % GATE)
+    text = (text or "").strip()
+    if status != 0 or not text.startswith(GATE + "="):
+        return None
+    try:
+        return float(text.split()[0].split("=", 1)[1])
+    except ValueError:
+        return None
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--seconds", type=float, default=300.0)
@@ -65,6 +83,23 @@ def main(argv=None):
     out.mkdir(parents=True, exist_ok=True)
     say = Tee(out / "output.txt")
     st = sent_tap.SentTap(out)
+    gate_before = None
+    if not args.no_test:
+        gate_before = gate_value(st)
+        if gate_before is not None and gate_before > GATE_OFF:
+            st.command("p set %s %g" % (GATE, GATE_OFF))
+            say("U1: гейт наушников %s %g -> %g на время теста (не сохраняется)" % (GATE, gate_before, GATE_OFF))
+        else:
+            gate_before = None
+    try:
+        return run(args, out, say, st)
+    finally:
+        if gate_before is not None:
+            st.command("p set %s %g" % (GATE, gate_before))
+            say("U1: %s снова %s" % (GATE, gate_value(st)))
+
+
+def run(args, out, say, st):
     tap_test = None
     if not args.no_test:
         status, text = st.command("tap test %d" % int(args.seconds + EXTRA_S))

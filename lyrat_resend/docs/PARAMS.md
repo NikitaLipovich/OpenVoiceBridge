@@ -133,6 +133,11 @@ seq (the board answers from its copy and does not run it twice).
 same names at the top level; non-number keys are ignored, names the board does not have are listed and skipped.
 `hp_tune.py defaults calib.json --save` applies and saves them.
 
+Calibrations in `tools/bench/calib/`: `ul_gain.json` (003), `echo_howl.json` (004), `hp_path.json` (005) and
+`u1_defaults.json` = all three + `vol_db 0`, `agc 1`: every saved knob at the firmware default (goal 006 checked that
+`p list` equals it). `hp_tune.py --calib calib/u1_defaults.json`, key `d`, brings the board back to them; as the
+defaults equal the firmware's, `p save` after it leaves the store empty.
+
 ## Mic path toward the phone (goal 003)
 
 `main/ul_gain.c` (plain C) + `main/ul_gain_ctl.c` (knobs, log line `UL in=.. out=.. sp=.. pk=in/out g=.. lvl=.. fl=..

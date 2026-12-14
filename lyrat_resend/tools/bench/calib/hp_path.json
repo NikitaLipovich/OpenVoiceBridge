@@ -1,0 +1,17 @@
+{
+ "params": {
+  "hp_on": 1,
+  "hp_amp": 0,
+  "hp_ceil_nhpt": -16.0,
+  "hp_ceil_tda": -7.0,
+  "hp_dc_hz": 30.0,
+  "hp_lpf_hz": 0.0,
+  "hp_ramp_ms": 20.0,
+  "hp_fade_ms": 5.0,
+  "hp_rel_ms": 80.0,
+  "hp_dck": 1,
+  "hp_gate_db": -60.0,
+  "hp_gate_ms": 300.0
+ },
+ "source": "u1-audio-fix 005: N-HPT model (ceiling -16 dBFS for loads from 16 ohm), TDA1308 estimate -7 dBFS, offline run of hp_path on 20261214-221015_down.wav; = hp_default_cfg in main/hp_path.c"
+}
