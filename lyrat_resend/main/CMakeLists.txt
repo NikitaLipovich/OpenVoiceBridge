@@ -3,7 +3,7 @@
 set(board_srcs "")
 set(board_incs "")
 if(DEFINED LYRAT_BOARD AND LYRAT_BOARD STREQUAL "u1")
-    set(board_srcs "u1_audio.c" "u1_pcm.c")
+    set(board_srcs "u1_audio.c" "u1_pcm.c" "hp_path.c" "hp_path_ctl.c")
     set(board_incs "../../platform/components/plat_core/include")
 endif()
 idf_component_register(SRCS ${board_srcs} "voice_ns.c" "main.c" "aec.c" "spectral_ns.c" "msbc_codec.c" "plc.c" "link_power.c" "voice_ns.c"

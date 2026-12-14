@@ -21,4 +21,8 @@ int u1_audio_set_vol(int percent);     // headphone volume, 0..100; returns the 
 // Headphone volume in dB, U1_VOL_DB_OFF (silence) .. 0 (plan u1-audio-fix goal 002, the registry's vol_db); returns
 // the value now in use. u1_audio_set_vol(percent) is the same scale: percent = 100 * 10^(dB/20).
 float u1_audio_set_vol_db(float db);
+float u1_audio_vol_db(void);           // the volume now in effect, dB (U1_VOL_DB_OFF = silence)
+// Goal u1-audio-fix/005: true when the headphone path (hp_path_ctl.h) applies the volume with a ramp before its
+// limiter; u1_audio_write then writes the samples at unity.
+void u1_audio_vol_in_path(bool on);
 int u1_audio_mic_slot(void);           // slot the microphone was found in last: 0 left, 1 right

@@ -20,6 +20,7 @@ static i2s_chan_handle_t s_tx, s_rx;
 static volatile int32_t s_gain_q8, s_vol_q15;
 static volatile int s_gain_db = U1_MIC_GAIN_DB_DEFAULT, s_vol = U1_VOL_DEFAULT, s_slot;
 static volatile float s_vol_db;         // what u1_audio_set_vol_db() last put in effect
+static volatile bool s_vol_in_path;     // goal u1-audio-fix/005: hp_path applies the volume
 static int32_t s_rx_words[U1_MAX_FRAMES * 2], s_tx_words[U1_MAX_FRAMES * 2];
 
 esp_err_t u1_audio_init(int frames_per_dma)
@@ -73,7 +74,7 @@ bool u1_audio_read(int16_t *stereo, size_t frames)
 bool u1_audio_write(const int16_t *stereo, size_t frames)
 {
     if (!s_tx || frames > U1_MAX_FRAMES) return false;
-    u1_pcm_to_dac(stereo, s_tx_words, frames, s_vol_q15);
+    u1_pcm_to_dac(stereo, s_tx_words, frames, s_vol_in_path ? 32767 : s_vol_q15);
     size_t done = 0;
     return i2s_channel_write(s_tx, s_tx_words, frames * 2 * sizeof(int32_t), &done, 1000) == ESP_OK &&
            done == frames * 2 * sizeof(int32_t);
@@ -108,5 +109,9 @@ float u1_audio_set_vol_db(float db)
     s_vol = db <= U1_VOL_DB_OFF ? 0 : (int)lroundf(100.0f * powf(10.0f, db / 20.0f));
     return db;
 }
+
+float u1_audio_vol_db(void) { return s_vol_db; }
+
+void u1_audio_vol_in_path(bool on) { s_vol_in_path = on; }
 
 int u1_audio_mic_slot(void) { return s_slot; }

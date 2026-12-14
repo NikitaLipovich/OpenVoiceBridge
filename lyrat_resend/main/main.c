@@ -74,6 +74,7 @@
 #endif
 #if BOARD_U1
 #include "u1_audio.h"
+#include "hp_path_ctl.h"     // goal u1-audio-fix/005: headphone path (volume ramp, limiter, gate)
 #else
 #include "esp_codec_dev.h"
 #include "esp_codec_dev_defaults.h"
@@ -1154,6 +1155,7 @@ static void i2s_tx_task(void *arg)
 
     size_t have = 0;
     bool   starting = true;
+    bool   first = true;        // goal u1-audio-fix/005: the next frame starts a stream (headphone path fades in)
 
     ESP_LOGI(TAG, "i2s_tx_task started (core %d)", xPortGetCoreID());
 
@@ -1171,9 +1173,11 @@ static void i2s_tx_task(void *arg)
                 continue;
             }
             starting = false;
+            first = true;
             call_agc_drop_delay(&s_agc);    // the frame left from the last stream is not sent
         }
         size_t   received = 0;
+        size_t real = SAMPLES_PER_FRAME;   // real samples of this frame (fewer when the sound stops in it)
         uint8_t *data     = (uint8_t *)xRingbufferReceiveUpTo(
                                 s_rb_call_rx, &received,
                                 pdMS_TO_TICKS(100), FRAME_BYTES_MONO - have);
@@ -1184,6 +1188,7 @@ static void i2s_tx_task(void *arg)
         } else if (have > 0) {
             // The sound has stopped: the rest of the last buffer is silence.
             memset((uint8_t *)mono_buf + have, 0, FRAME_BYTES_MONO - have);
+            real = have / sizeof(int16_t);
             have = FRAME_BYTES_MONO;
             starting = true;
         } else {
@@ -1235,6 +1240,15 @@ static void i2s_tx_task(void *arg)
         if (s_dsp.aec_on) {
             lyrat_aec_write_reference(mono_buf, n);
         }
+
+#if BOARD_U1
+        // Goal u1-audio-fix/005: volume ramp, limiter at the amplifier's ceiling, gate, fades (hp_path_ctl.h)
+        hp_path_run(mono_buf, stereo_buf, n, first, real);
+        first = false;
+#else
+        (void)first;
+        (void)real;
+#endif
 
         // Send to DAC
 #ifdef BENCH_NS_INJECT
@@ -2157,6 +2171,9 @@ static void print_help(void)
     CMD_OUT("  cg N   — Call gain (1-8); with agc on, the starting gain");
     CMD_OUT("  agc on|off|? — automatic call gain, no clipping (default on); ? = gain, level, floor, guard, clips");
     CMD_OUT("  vol N  — ES8388 output vol (0-100)");
+#if BOARD_U1
+    CMD_OUT("  hpa [nhpt|tda1308|clear] — headphone amp profile / path state");
+#endif
     CMD_OUT("  tone 1|2|0 — 400/1000/1800 Hz, 1 s each (2: only 1800 Hz), instead of the mic");
     CMD_OUT("  mute on|off|toggle|? — silence to the phone (frames go on); key Rec toggles, green LED = muted");
     CMD_OUT("  scan 0|1 — keep page and inquiry scans on during SCO, default 0");
@@ -2380,6 +2397,12 @@ static void process_cmd(char *line)
         // Goal u1-audio-fix/002: the parameter registry (docs/PARAMS.md); a bad request answers with status 1
         if (!tp_command(line + 1, s_tp_out, sizeof(s_tp_out))) s_cmd_unknown = true;
         CMD_OUT("%s", s_tp_out);
+#if BOARD_U1
+    } else if (strcmp(cmd, "hpa") == 0) {
+        // Goal u1-audio-fix/005: headphone amplifier profile and the path's state (hp_path_ctl.h)
+        if (!hp_path_cmd(line + 3, s_tp_out, sizeof(s_tp_out))) s_cmd_unknown = true;
+        CMD_OUT("%s", s_tp_out);
+#endif
     } else if (strcmp(cmd, "hpf") == 0) {
         CMD_OUT("hpf = %d", toggle(&s_dsp.hpf_on, val));
     } else if (strcmp(cmd, "notch") == 0) {
@@ -3192,6 +3215,9 @@ void app_main(void)
     heap_mark("audio");
     mic_mute_init();
     tune_params_start();        // goal u1-audio-fix/002: saved values of the knobs; DSP modules register after this
+#if BOARD_U1
+    hp_path_start();            // goal u1-audio-fix/005: hp_* knobs, the volume goes through the headphone path
+#endif
 
     // Bluetooth
     panic_rec_stage(PANIC_STAGE_BT);
