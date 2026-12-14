@@ -16,6 +16,8 @@ idf_component_register(SRCS ${board_srcs} "voice_ns.c" "main.c" "aec.c" "spectra
                         driver
                         esp_timer
                         heap
+                        esp_psram
+                        spi_flash
                         app_update
                         esp_app_format
                         log

@@ -101,6 +101,9 @@ static void esco_print(void);     // goal 100, near process_cmd
 #include "bench_variant.h"
 #endif
 #include "hal/brownout_hal.h"
+#if CONFIG_SPIRAM
+#include "esp_psram.h"
+#endif
 #include "hal/brownout_ll.h"    // the latched raw flag of the detector, for the supply watch (goal 098)
 
 // BR/EDR transmit power, esp_power_level_t: 0 is -12 dBm, 4 is 0 dBm, 5 +3, 6 +6, 7 +9 dBm. The stack's own default is
@@ -1756,6 +1759,8 @@ static esp_err_t audio_init(void)
 
 static esp_err_t bt_init(void)
 {
+    // Goal u1-panic/002: classic only, so the controller's BLE memory goes back to the heap (U1 runs without PSRAM).
+    ESP_ERROR_CHECK(esp_bt_controller_mem_release(ESP_BT_MODE_BLE));
     esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_bt_controller_init(&bt_cfg));
     ESP_ERROR_CHECK(esp_bt_controller_enable(ESP_BT_MODE_CLASSIC_BT));
@@ -2832,6 +2837,82 @@ static void panic_report_hold(bool have_record)
              (int)((esp_timer_get_time() - t0) / 1000), lyrat_s3_acks());
 }
 
+#if CONFIG_IDF_TARGET_ESP32
+#include "soc/gpio_reg.h"
+#include "soc/rtc.h"
+#include "soc/rtc_cntl_reg.h"
+#include "hal/efuse_ll.h"
+#include "soc/spi_reg.h"
+#include "soc/io_mux_reg.h"
+#include "soc/gpio_periph.h"
+#include "esp_flash.h"
+#include "esp_rom_efuse.h"
+// Goal u1-panic/002: the latched strapping pins and the VDD_SDIO setting. A WROVER module needs VDD_SDIO = 3.3 V
+// (flash and PSRAM are 3.3 V parts); MTDI (GPIO12) high at reset selects 1.8 V unless eFuse forces it.
+static void log_boot_straps(void)
+{
+    uint32_t strap = REG_READ(GPIO_STRAP_REG);
+    uint32_t sdio = REG_READ(RTC_CNTL_SDIO_CONF_REG);
+    rtc_vddsdio_config_t cfg = rtc_vddsdio_get_config();
+    ESP_LOGW(TAG, "BOOT strap=0x%02" PRIx32 " mtdi=%d vddsdio=%s src=%s sdio_conf=0x%08" PRIx32
+             " efuse_force=%d efuse_tieh=%d gpio12_now=%d", strap & 0x7f, (strap & BIT(5)) ? 1 : 0,
+             cfg.tieh == RTC_VDDSDIO_TIEH_1_8V ? "1.8V" : "3.3V",
+             (sdio & RTC_CNTL_SDIO_FORCE) ? "rtc" : (efuse_ll_get_sdio_force() ? "efuse" : "strap"), sdio,
+             (int)efuse_ll_get_sdio_force(), (int)efuse_ll_get_sdio_tieh(),
+             (int)((REG_READ(GPIO_IN_REG) >> 12) & 1));
+    // The flash side (RESEARCH A4 of u1-panic): JEDEC ID, read mode of the driver, package, the eFuse flash pins
+    // (0 = the default pins), SPI0 (cache) control/user/user1/clock and the drive strength of the flash pins 6..11.
+    uint32_t jedec = 0;
+    esp_flash_read_id(esp_flash_default_chip, &jedec);
+    esp_flash_io_mode_t io = esp_flash_default_chip->read_mode;
+    static const uint8_t fl_pins[] = {6, 7, 8, 9, 10, 11, 16, 17};
+    char drv[24];
+    for (int i = 0; i < 8; i++) drv[i] = (char)('0' + ((REG_READ(GPIO_PIN_MUX_REG[fl_pins[i]]) >> FUN_DRV_S) & FUN_DRV_V));
+    drv[8] = 0;
+    ESP_LOGW(TAG, "BOOT flash: jedec=0x%06" PRIx32 " mode=%d pkg=%" PRIu32 " fl_gpio=0x%" PRIx32
+             " spi0 ctrl=0x%08" PRIx32 " user=0x%08" PRIx32 " user1=0x%08" PRIx32 " clock=0x%08" PRIx32 " drv6-11,16,17=%s",
+             jedec, (int)io, efuse_ll_get_chip_ver_pkg(), esp_rom_efuse_get_flash_gpio_info(),
+             REG_READ(SPI_CTRL_REG(0)), REG_READ(SPI_USER_REG(0)), REG_READ(SPI_USER1_REG(0)), REG_READ(SPI_CLOCK_REG(0)),
+             drv);
+#if !CONFIG_SPIRAM
+    // Only without PSRAM: its CS (GPIO16) and CLK (GPIO17) are free then. A pin that reads 0 with the weak internal
+    // pull-up is held low from outside. No pull-down on CS: it could select the PSRAM during a flash read.
+    int lv[5];
+    gpio_set_direction(GPIO_NUM_16, GPIO_MODE_INPUT);
+    gpio_set_direction(GPIO_NUM_17, GPIO_MODE_INPUT);
+    gpio_set_pull_mode(GPIO_NUM_16, GPIO_FLOATING);
+    gpio_set_pull_mode(GPIO_NUM_17, GPIO_FLOATING);
+    esp_rom_delay_us(500);
+    lv[0] = gpio_get_level(GPIO_NUM_16);
+    lv[1] = gpio_get_level(GPIO_NUM_17);
+    gpio_set_pull_mode(GPIO_NUM_16, GPIO_PULLUP_ONLY);
+    gpio_set_pull_mode(GPIO_NUM_17, GPIO_PULLUP_ONLY);
+    esp_rom_delay_us(500);
+    lv[2] = gpio_get_level(GPIO_NUM_16);
+    lv[3] = gpio_get_level(GPIO_NUM_17);
+    gpio_set_pull_mode(GPIO_NUM_17, GPIO_PULLDOWN_ONLY);
+    esp_rom_delay_us(500);
+    lv[4] = gpio_get_level(GPIO_NUM_17);
+    gpio_set_pull_mode(GPIO_NUM_17, GPIO_FLOATING);
+    ESP_LOGW(TAG, "BOOT psram pins: cs16 float=%d pu=%d, clk17 float=%d pu=%d pd=%d (pin floating = pu 1, pd 0)",
+             lv[0], lv[2], lv[1], lv[3], lv[4]);
+#endif
+}
+#else
+static void log_boot_straps(void) {}
+#endif
+
+// Goal u1-panic/002: internal and DMA heap after each start stage (the build without PSRAM must fit in them).
+static void heap_mark(const char *after)
+{
+    ESP_LOGW(TAG, "HEAP after %s: int free=%u big=%u dma free=%u big=%u min=%u", after,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
+             (unsigned)esp_get_minimum_free_heap_size());
+}
+
 void app_main(void)
 {
 #ifdef BENCH_MAC_PATCH
@@ -2856,6 +2937,7 @@ void app_main(void)
     esp_reset_reason_t reset_reason = esp_reset_reason();
     ESP_LOGI(TAG, "BOOT reset_reason=%s code=%d boots=%" PRIu32 " panic_rec=%d", reset_reason_name(reset_reason),
              (int)reset_reason, panic_rec_boots(), panic_rec_valid() + panic_rec_pending());
+    log_boot_straps();
 
     // Goal u1-panic/001: the control UART first of all, so a record of the last panic (and the log of this start up to
     // a new one) reaches the PC through the S3; until s_init_done it runs only "panic".
@@ -2868,6 +2950,20 @@ void app_main(void)
 #endif
     panic_rec_stage(PANIC_STAGE_REPORT);
     panic_report_hold(panic_rec_pending());
+#if CONFIG_SPIRAM && !CONFIG_SPIRAM_BOOT_INIT
+    // Diagnostic build (RESEARCH A5/A6 of u1-panic): the PSRAM starts here, not in the IDF startup, so the log above
+    // and a panic record of this start reach the PC first, and the brownout detector watches the start of the PSRAM
+    // at its highest level with reset (a sag gives reset_reason=BROWNOUT instead of a panic).
+    brownout_hal_config_t late_bod = {
+        .threshold = 7, .enabled = true, .reset_enabled = true, .flash_power_down = false, .rf_power_down = false,
+    };
+    brownout_hal_config(&late_bod);
+    ESP_LOGW(TAG, "PSRAM late init: brownout level 7 with reset, starting the PSRAM in 1 s");
+    vTaskDelay(pdMS_TO_TICKS(1000));      // the log ring drains to the S3 meanwhile
+    esp_err_t pr = esp_psram_init();
+    ESP_LOGW(TAG, "PSRAM late init: %s, size %u", esp_err_to_name(pr), (unsigned)(pr == ESP_OK ? esp_psram_get_size() : 0));
+    vTaskDelay(pdMS_TO_TICKS(500));
+#endif
     bod_watch_init();
     ESP_LOGI(TAG, "=== LyraT Phone Stream — All Phases ===");
 
@@ -2888,6 +2984,7 @@ void app_main(void)
     ESP_LOGI(TAG, "Free heap: %"PRIu32" bytes", esp_get_free_heap_size());
 
     panic_rec_stage(PANIC_STAGE_DSP);
+    heap_mark("nvs");
 
     // Ring buffers — BT path
     s_rb_call_rx = xRingbufferCreate(FRAME_BYTES_MONO * RINGBUF_FRAMES,
@@ -2902,12 +2999,16 @@ void app_main(void)
 
     // AEC
     lyrat_aec_init();
+    heap_mark("aec");
     spectral_ns_init();
+    heap_mark("sns");
     voice_ns_init();
+    heap_mark("vns");
 
     // Audio: I2C + I2S + ES8388
     panic_rec_stage(PANIC_STAGE_AUDIO);
     ESP_ERROR_CHECK(audio_init());
+    heap_mark("audio");
     mic_mute_init();
 
     // Bluetooth
@@ -2916,10 +3017,12 @@ void app_main(void)
     ESP_LOGW(TAG, "BENCH: Bluetooth disabled");
 #else
     ESP_ERROR_CHECK(bt_init());
+    heap_mark("bt");
     s_bt_ready = true;
 #endif
     panic_rec_stage(PANIC_STAGE_OTA);
     lyrat_ota_init();
+    heap_mark("ota");
     panic_rec_stage(PANIC_STAGE_TASKS);
 
     // Tasks on Core 1 (Core 0 = BT stack)
@@ -2938,9 +3041,9 @@ void app_main(void)
 
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(10000));
-        ESP_LOGI(TAG, "SCO=%s heap=%"PRIu32,
+        ESP_LOGI(TAG, "SCO=%s heap=%"PRIu32" min=%"PRIu32,   // min: lowest free heap since start (goal u1-panic/002)
                  s_sco_active ? "active" : "idle",
-                 esp_get_free_heap_size());
+                 esp_get_free_heap_size(), esp_get_minimum_free_heap_size());
         if (s_sco_active) {
             sco_stats_log("live");
             esp_hf_client_pkt_stat_nums_get(s_sco_handle);

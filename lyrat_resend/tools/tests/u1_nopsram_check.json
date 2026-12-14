@@ -1,0 +1,7 @@
+[
+ {"name": "u1_nopsram",
+  "what": "U1 without PSRAM (goal u1-panic/002): sdkconfig.defaults.u1 + CMake hook, lazy WebRTC handle and its RAM guard, RAM trims",
+  "cmd": ["python", "-m", "unittest", "-v", "test_u1_nopsram"],
+  "cwd": "lyrat_resend/tools/tests",
+  "timeout": 120}
+]

@@ -1,3 +1,4 @@
+#include "sdkconfig.h"
 #include "voice_ns.h"
 
 #if __has_include("bench_variant.h")
@@ -45,6 +46,40 @@ static volatile bool s_recal;
 static int s_cal_frames;
 
 static ns_handle_t s_web[VNS_COUNT];
+
+// Goal u1-panic/002: without PSRAM a WebRTC handle (~42 KB) lives in internal RAM, and three of them do not leave
+// room for I2S and Bluetooth. Then only the handle of the current mode exists: the command task creates the next one
+// (commands run one at a time), the mic task frees the old one when it switches. With PSRAM all three stay.
+#if CONFIG_SPIRAM
+#define VNS_LAZY 0
+#else
+#define VNS_LAZY 1
+#endif
+static const int s_web_level[VNS_COUNT] = {[VNS_WEB0] = 0, [VNS_WEB1] = 1, [VNS_WEB2] = 2};
+
+static bool is_web_pro(int mode) { return mode == VNS_WEB0 || mode == VNS_WEB1 || mode == VNS_WEB2; }
+
+// ns_pro_create() does not check its allocations: short of RAM it writes through NULL (StoreProhibited in
+// WebRtcNs_set_policy_core, seen on U1). So without PSRAM it is called only with its size free plus a reserve for
+// Bluetooth; 41752 bytes = the drop of free RAM over voice_ns_init on U1 (HEAP lines, goal u1-panic/002).
+#define NS_PRO_BYTES    41752
+#define NS_PRO_RESERVE  8192    // after the handle about as much stays free as after a normal start
+
+static ns_handle_t web_create(int mode)
+{
+    if (VNS_LAZY) {
+        size_t free8 = heap_caps_get_free_size(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+        if (free8 < NS_PRO_BYTES + NS_PRO_RESERVE) {
+            ESP_LOGE(TAG, "ns=%s: only %u bytes free, a WebRTC handle needs %u + %u reserve; switch through ns off",
+                     s_names[mode], (unsigned)free8, NS_PRO_BYTES, NS_PRO_RESERVE);
+            return NULL;
+        }
+    }
+    ns_handle_t h = ns_pro_create(10, s_web_level[mode], 16000);
+    if (!h) ESP_LOGE(TAG, "ns_pro_create %d failed, internal free %u", s_web_level[mode],
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    return h;
+}
 static int16_t s_in[WEB_FIFO];
 static int16_t s_out[WEB_FIFO];
 static int s_in_n, s_out_n;
@@ -254,7 +289,12 @@ void voice_ns_frame(int16_t *samples, size_t n)
     if (switching) {
         fade(samples + (n - FADE_SAMPLES), FADE_SAMPLES, false);
         // The rest of the time this frame stays silent on the line, the first of the new mode comes up from zero.
+        int old = s_cur;
         s_cur = req;
+        if (VNS_LAZY && is_web_pro(old) && s_web[old]) {
+            ns_destroy(s_web[old]);    // no longer used by this task, and no command creates a handle while a switch waits
+            s_web[old] = NULL;
+        }
         mode_start(req);
         s_fade_in = true;
         s_switches++;
@@ -284,12 +324,8 @@ static bool mode_available(int mode)
 
 void voice_ns_init(void)
 {
-    static const int web_level[] = {0, 1, 2};
-    for (int i = 0; i < 3; i++) {
-        s_web[VNS_WEB0 + i] = ns_pro_create(10, web_level[i], 16000);
-        if (!s_web[VNS_WEB0 + i]) {
-            ESP_LOGE(TAG, "ns_pro_create %d failed", web_level[i]);
-        }
+    for (int m = VNS_WEB0; m <= VNS_WEB2; m++) {
+        if (!VNS_LAZY || m == s_cur) s_web[m] = web_create(m);
     }
 #ifdef BENCH_NS_AFE
     s_web[VNS_WEBO] = ns_create(10);
@@ -329,6 +365,14 @@ const char *voice_ns_names(void)
 
 void voice_ns_request(int mode)
 {
+#if VNS_LAZY
+    if (mode < 0 || mode >= VNS_COUNT) return;
+    if (s_req != s_cur) {
+        ESP_LOGW(TAG, "ns=%s refused: a switch is still in progress", s_names[mode]);
+        return;
+    }
+    if (is_web_pro(mode) && mode != s_cur && !s_web[mode]) s_web[mode] = web_create(mode);
+#endif
     if (mode_available(mode)) s_req = mode;
 }
 

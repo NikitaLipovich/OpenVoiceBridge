@@ -1,0 +1,15 @@
+# U1 (variant D, ESP32-WROVER DevKitC) on top of sdkconfig.defaults(.esp32): CMakeLists.txt adds this file when the
+# build is made with -D LYRAT_BOARD=u1 (fw.py --hw d). Goal u1-panic/002.
+#
+# No PSRAM: on the bench U1 the first access to the PSRAM breaks flash reads (the cache then reads 0xFF:
+# IllegalInstruction / LoadProhibited at 0xffffffff inside esp_psram_impl_enable, before app_main, at 80 and 40 MHz;
+# straps and VDD_SDIO are fine). Without PSRAM the firmware fits in internal RAM: one WebRTC noise handle instead of
+# three (voice_ns.c), half the log ring, 6 I2S DMA buffers, the controller's BLE memory released.
+CONFIG_SPIRAM=n
+# Not used by main/: their control blocks only take RAM. A2DP stays: the mSBC codec uses its SBC code.
+CONFIG_BT_BLE_ENABLED=n
+CONFIG_BT_HFP_AG_ENABLE=n
+CONFIG_BT_AVRCP_ENABLED=n
+CONFIG_BT_GOEPC_ENABLED=n
+CONFIG_BT_ACL_CONNECTIONS=2
+CONFIG_BT_BLE_DYNAMIC_ENV_MEMORY=y

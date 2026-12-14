@@ -1,4 +1,5 @@
 // Audio of the U1 board, see u1_audio.h. Pins: platform/components/plat_core/include/plat_pins.h (wires of goal 508).
+#include "sdkconfig.h"
 #include "u1_audio.h"
 
 #include <stdlib.h>
@@ -11,7 +12,7 @@
 static const char *TAG = "U1AUD";
 
 #define U1_SAMPLE_RATE  16000
-#define U1_MAX_FRAMES   480
+#define U1_MAX_FRAMES   240     // one frame of main.c (SAMPLES_PER_FRAME); 480 cost 7.7 KB of RAM for nothing
 
 static i2s_chan_handle_t s_tx, s_rx;
 static volatile int32_t s_gain_q8, s_vol_q15;
@@ -21,7 +22,13 @@ static int32_t s_rx_words[U1_MAX_FRAMES * 2], s_tx_words[U1_MAX_FRAMES * 2];
 esp_err_t u1_audio_init(int frames_per_dma)
 {
     i2s_chan_config_t chan = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+#if CONFIG_SPIRAM
     chan.dma_desc_num = 8;
+#else
+    // Goal u1-panic/002: without PSRAM the 2 x 8 DMA buffers (30 KB) left too little RAM; 6 x 15 ms per direction
+    // still covers a late task and plays 30 ms less of old sound to the DAC.
+    chan.dma_desc_num = 6;
+#endif
     chan.dma_frame_num = frames_per_dma;
     chan.auto_clear = true;            // a late writer gives the DAC silence, not old sound in a loop
     esp_err_t err = i2s_new_channel(&chan, &s_tx, &s_rx);

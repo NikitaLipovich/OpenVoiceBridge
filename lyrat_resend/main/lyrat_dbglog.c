@@ -4,6 +4,7 @@
 // in each heartbeat ack whether a PC listens and at which level; only then the control UART task drains the ring into
 // frames CTL_T_LOG, at most LOG_RATE bytes a second, a sixth of the line at 115200. Without a listener the lines wait,
 // so those of the start reach the PC later.
+#include "sdkconfig.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -14,7 +15,11 @@
 #include "esp_timer.h"
 #include "lyrat_link.h"
 
+#if CONFIG_SPIRAM
 #define LOG_LINES     96
+#else
+#define LOG_LINES     48    // goal u1-panic/002: without PSRAM the ring is in internal RAM, half of it is enough
+#endif
 #define LOG_RATE      2000        // bytes per second onto the UART
 #define LOG_BURST     1024
 #define LOG_FRAME     600         // payload of one frame at most

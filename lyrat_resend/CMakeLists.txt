@@ -4,5 +4,10 @@
 # CMakeLists in this exact order for cmake to work correctly
 cmake_minimum_required(VERSION 3.16)
 
+# U1 (fw.py --hw d, -D LYRAT_BOARD=u1): its own defaults on top, see sdkconfig.defaults.u1 (no PSRAM, goal u1-panic/002).
+if(DEFINED LYRAT_BOARD AND LYRAT_BOARD STREQUAL "u1")
+    set(SDKCONFIG_DEFAULTS "sdkconfig.defaults;sdkconfig.defaults.u1")
+endif()
+
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(lyrat_resend)
