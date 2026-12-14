@@ -36,6 +36,33 @@ The boot log has `TUNE params=N saved=S`.
 The old commands answer as before (`volume = N`, `hw_gain = N dB`, `agc=...`, `mute=...`) and go through the registry,
 so `p list` always shows what is in use.
 
+### Headphone path (goal 005, `main/hp_path.c`, `hp_path_ctl.c`; command `hpa`)
+
+The call audio toward the headphones after the call AGC: spike repair, DC block, optional low-pass, the volume `vol_db`
+with a ramp (applied here, not in `u1_audio_write`), a look-ahead peak limiter at the ceiling of the amplifier profile,
+fades at stream start/stop and a gate that sends exact zeros in pauses (the PCM5102A mutes its output after 1024 zero
+frames). `hpa` prints the settings and counters (peak, limiter samples, smallest gain, clamps, spikes, gated frames);
+`hpa nhpt|tda1308` picks the profile (= `p set hp_amp 0|1`, `p save` to keep it); `hpa clear` zeroes the counters.
+
+| Name | Type | Range | Default | What |
+|---|---|---|---|---|
+| `hp_on` | switch | 0/1 | 1 | the path; 0 = as before goal 005 (volume as a plain scale in `u1_audio_write`) |
+| `hp_amp` | int | 0 nhpt, 1 tda1308 | 0 | amplifier profile (which ceiling) |
+| `hp_ceil_nhpt` | float | −30 … 0 dBFS | −16 | max output peak with the N-HPT source follower (3 % THD at −15 dBFS into 16 Ω, −10 into 32 Ω) |
+| `hp_ceil_tda` | float | −30 … 0 dBFS | −7 | max output peak with the TDA1308 module (≈1.5 V peak from 4.1 V at unity module gain) |
+| `hp_dc_hz` | float | 0 … 200 Hz | 30 | DC block corner, 0 off |
+| `hp_lpf_hz` | float | 0, 1000 … 7500 Hz | 0 | low-pass corner, 0 off |
+| `hp_ramp_ms` | float | 1 … 500 ms | 20 | time constant of the volume ramp |
+| `hp_fade_ms` | float | 0 … 50 ms | 5 | fade at stream start/stop and gate open/close |
+| `hp_rel_ms` | float | 10 … 1000 ms | 80 | limiter release |
+| `hp_dck` | switch | 0/1 | 1 | spike repair |
+| `hp_gate_db` | float | −90 … −30 dBFS | −60 | gate opens above this frame peak of the input; −90 off |
+| `hp_gate_ms` | float | 20 … 3000 ms | 300 | gate hold before it closes |
+| `hp_apll` | switch | 0/1 | 0 | I2S clock from the APLL (exact BCLK for the DAC's PLL) instead of PLL_F160M; changes live |
+
+PC: `tools/dsp/hp_offline.py IN.wav --out OUT.wav --vol-db V --amp nhpt|tda1308` runs the same C over a recording;
+tests `run_tests.py --only hp_path`.
+
 ## Registering a parameter (goals 003–005)
 
 Each DSP module keeps its state in its own file (`main/ul_gain.c`, `main/echo_howl.c`, `main/hp_path.c`, R11) and
