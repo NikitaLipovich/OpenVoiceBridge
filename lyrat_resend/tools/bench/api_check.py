@@ -3,6 +3,12 @@
 
     python lyrat_resend/tools/bench/api_check.py          # S3, LyraT console commands, mute, benchd, log
     python lyrat_resend/tools/bench/api_check.py --sco    # + the audio channel 10 s without a call (sco_probe)
+    python lyrat_resend/tools/bench/api_check.py --no-autoreset   # do not reset a silent U1
+
+Auto reset (u1-audio-fix 007): when the S3 hears no frame from U1 (its TX off, "no_tx") for more than
+--autoreset-after seconds (10), the check resets U1 through the S3 (s3_uart cmd u1reset: EN low 200 ms), waits for its
+app (updater ~12 s first), self-test and PSRAM guard, and runs the checks on the new start; the row "U1 auto reset" says so. The reset is reported, it does not make a FAIL a PASS
+by itself: every later check must pass on the restarted U1.
 
 Every check is a real request with a short timeout and a check of the answer's meaning; no screens, no app.
 Takes the bench lock only while it runs (when benchd runs). Leaves the board as it found it (mute restored).
@@ -50,6 +56,8 @@ def cmd(ch, text, want):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--sco", action="store_true", help="also open the audio channel 10 s without a call")
+    ap.add_argument("--no-autoreset", action="store_true", help="never reset a silent U1 through the S3")
+    ap.add_argument("--autoreset-after", type=float, default=10.0, help="seconds of silence of U1 before the reset")
     args = ap.parse_args()
     t_all = time.monotonic()
 
@@ -62,6 +70,30 @@ def main():
     try:
         ch = s3_uart.Channel()
         state = {}
+
+        def silent_s(q):
+            # seconds since the last frame of U1 as the S3 counts them; since the S3's start when none came yet
+            last = q.get("last_frame_ms", -1)
+            return (last if last >= 0 else q.get("up_ms", 0)) / 1000.0
+
+        q = ch.query()
+        if q and q.get("tx_on") != 1:
+            t_wait = time.monotonic()
+            while q and q.get("tx_on") != 1 and silent_s(q) <= args.autoreset_after and \
+                    time.monotonic() - t_wait < args.autoreset_after + 1:
+                time.sleep(0.5)    # a U1 that is just starting gets its time first
+                q = ch.query() or q
+            if q and q.get("tx_on") != 1:
+                if args.no_autoreset:
+                    rows.append(("U1 auto reset", True, 0, "U1 silent %.0f s, --no-autoreset" % silent_s(q)))
+                    print("  --   U1 auto reset         U1 silent %.0f s, --no-autoreset" % silent_s(q), flush=True)
+                else:
+                    def autoreset():
+                        r = ch.u1_reset()
+                        ok = bool(r["app"]) and r["selftest"] == "pass" and r["psram"] in ("normal", "off")
+                        return ok, "U1 silent %.0f s: u1reset code=%s, app in %s s, selftest=%s psram=%s (u1rst=%s)" % (
+                            silent_s(q), r["code"], r["s"], r["selftest"], r["psram"], r["u1rst"])
+                    check("U1 auto reset", autoreset)
 
         def s3():
             q = ch.query()

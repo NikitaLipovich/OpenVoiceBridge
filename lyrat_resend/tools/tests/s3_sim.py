@@ -22,6 +22,9 @@ bond), unpair and ota; its log lines carry the uptime since its own start.
 Goal 097: console "simsco 1|0" opens or closes the headset channel with the firmware's lines (test only); --mic-frame-offset
 puts the mic's counter behind as on the board; --clicks marks both lines at the same bus frame for alignment tests.
 Goal 101: --play-call / --play-mic WAV play a file on that line in a loop from the S3's start, instead of the tones.
+u1-audio-fix 007: U1RST [ms] (the S3 pulls the LyraT's EN low: a hung, silent LyraT starts again through its updater with
+reset reason POWERON) and U1BOOT (the LyraT in its ROM loader: silent until U1RST); UQ counts them (u1rst, u1boot, u1_en,
+u1_io0). The console knows "psram" (the line of psram_guard.c, path normal).
 Goal 096: the LyraT is the updater in factory plus the headset firmware in ota_0 (upd_sim.py): every start goes
 through the updater (C rules of upd_mode.c, clock sped up by --upd-scale), "upd [8]" goes there, the updater takes
 images on its own UDP port (--lyrat-port, printed as lyrat_port) and from the relay, the headset firmware has no slot.
@@ -225,6 +228,9 @@ class LyratConsole:
             return ST_OK, "unpair removed=%d bonds_before=%d peers=0" % (before, before)
         if word == "ota" and self.sim:
             return ST_OK, self.sim.lyrat_ota_text()
+        if word == "psram":
+            return ST_OK, ("PSRAM guard: path=normal psram=yes size=8388608 attempts=1 errors=0 state=idle crashes=0 "
+                           "skips=0 next_test=none")
         if word == "_pair" and self.sim:
             # Not a firmware command: what the phone's pairing does to the board, for the tests of round.py link.
             self.bonds = 1
@@ -267,6 +273,8 @@ class Uart(s3_emu.Uart):
         self.sim = sim
 
     def send(self, direction, kind, payload, seq=None):
+        if direction == "to_s3" and self.sim is not None and self.sim.lyrat_silent:
+            return              # a silent (hung, or in its ROM loader) LyraT answers nothing, not even an OTA status
         raw = bytearray(H.ctl_frame(kind, (self.n if seq is None else seq) & 0xFFFF, payload))
         if self.ber:
             for i in range(len(raw)):
@@ -362,6 +370,9 @@ class Sim(s3_emu.Emulator):
         self.s3_restart_at = None
         self.txp = 80            # the driver's own cap after start, 20 dBm
         self.lyrat_silent = args.lyrat_silent
+        self.u1rst = self.u1boot = 0
+        self.u1_pulse_until = 0.0
+        self.lyrat_reboot_reason = ("SW", 3)
         self.tx_mode = TX_AUTO
         self.tx_edges = 0
         self.tx_on_now = False
@@ -425,7 +436,8 @@ class Sim(s3_emu.Emulator):
                 "bad_hdr": c["bad_header"], "bad_crc": c["bad_crc"], "trunc": c["truncated"], "noise": c["noise"],
                 "replies": self.relayed, "sent": self.cmds_sent, "refused": self.refused, "hb": self.hb_seen,
                 "last_frame_ms": int((now - self.last_frame) * 1000) if self.last_frame else -1,
-                "lyrat_up_s": hb[0] if hb else -1, "lyrat_flags": hb[1] if hb else -1, "sent_rx": 0, "sent_udp": 0, "sent_fail": 0}
+                "lyrat_up_s": hb[0] if hb else -1, "lyrat_flags": hb[1] if hb else -1, "sent_rx": 0, "sent_udp": 0, "sent_fail": 0,
+                "u1rst": self.u1rst, "u1boot": self.u1boot, "u1_en": int(now >= self.u1_pulse_until), "u1_io0": 1}
 
     def handle_ctl(self, text, peer):
         """ctl_request(): True when the text was a control word."""
@@ -477,6 +489,30 @@ class Sim(s3_emu.Emulator):
                 else:
                     err = 0x102          # ESP_ERR_INVALID_ARG
             reply = "UP %d %d" % (self.txp, err)
+        elif text == "U1RST" or text.startswith("U1RST ") or text == "U1BOOT":
+            # u1_pulse(): EN low for ms, then the LyraT starts from its updater; a hang is gone, the ROM loader too
+            boot = text == "U1BOOT"
+            try:
+                ms = int(text[6:]) if text.startswith("U1RST ") else 200
+            except ValueError:
+                ms = 0
+            now = time.monotonic()
+            if not 20 <= ms <= 2000:
+                code = 2
+            elif now < self.u1_pulse_until:
+                code = 1
+            else:
+                code = 0
+                self.u1_pulse_until = now + ms / 1000.0
+                if boot:
+                    self.u1boot += 1
+                    self.lyrat_silent = True       # in the ROM loader: no frames on the control line
+                else:
+                    self.u1rst += 1
+                    self.lyrat_silent = False
+                    self.lyrat_reboot_reason = ("POWERON", 1)
+                    self.lyrat_reboot_at = self.u1_pulse_until
+            reply = "%s %d %d" % ("U1BOOT" if boot else "U1RST", ms, code)
         elif text == "UQ":
             reply = json.dumps(self.uq(), separators=(",", ":"))
         else:
@@ -620,7 +656,8 @@ class Sim(s3_emu.Emulator):
             self.lyrat._boot("updater", 0)         # every start goes through the updater (goal 096)
             self.ly_rx.reset()
             self.ly_net_rx.new()
-            self.lyrat_booted("SW", 3)
+            self.lyrat_booted(*self.lyrat_reboot_reason)
+            self.lyrat_reboot_reason = ("SW", 3)
         if self.s3_restart_at and t >= self.s3_restart_at:
             self.s3_restart_at = None
             self.s3_booted()

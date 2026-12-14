@@ -76,6 +76,41 @@ class Uart(unittest.TestCase):
         self.assertEqual(rc, 0)
 
 
+class U1Reset(unittest.TestCase):
+    """u1-audio-fix 007: a hung, silent LyraT (U1) is reset through the S3's EN line and comes back through its updater."""
+
+    def setUp(self):
+        self.sim = simproc.Sim("--lyrat-silent")
+
+    def tearDown(self):
+        self.sim.close()
+
+    def test_cmd_u1reset_brings_a_silent_board_back(self):
+        rc, out, _, _ = run_tool("s3_uart.py", "cmd", "tone 0")
+        self.assertEqual((rc, last_json(out)["status"]), (1, 3))       # no_tx: the S3 hears nothing from it
+        rc, out, err, _ = run_tool("s3_uart.py", "cmd", "u1reset", "--wait", "30")
+        got = last_json(out)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual((got["code"], got["alive"], got["app"], got["selftest"], got["psram"], got["u1rst"]),
+                         (0, True, True, "pass", "normal", 1))
+        rc, out, _, _ = run_tool("s3_uart.py", "cmd", "tone 0")
+        self.assertEqual(rc, 0, out)
+        rc, out, _, _ = run_tool("s3_uart.py", "cmd", "u1reset", "--ms", "5", "--wait", "0")
+        self.assertEqual(last_json(out)["code"], 2)                    # out of 20..2000
+
+    def test_api_check_resets_by_itself_unless_told_not_to(self):
+        rc, out, _, _ = run_tool("api_check.py", "--no-autoreset", "--autoreset-after", "1")
+        self.assertIn("U1 silent", out)
+        self.assertIn("--no-autoreset", out)
+        self.assertNotIn("u1reset code", out)
+        rc, out, _, _ = run_tool("api_check.py", "--autoreset-after", "1")
+        row = next((l for l in out.splitlines() if "U1 auto reset" in l), "")
+        self.assertTrue(row.strip().startswith("OK"), out)
+        self.assertIn("selftest=pass psram=normal", row)
+        # the checks after the reset reach the restarted board (the simulator's console has no mute/bod: those fail)
+        self.assertRegex(out, r"OK\s+S3 answers \(UQ\).*tx_on=1")
+
+
 class UartNoisy(unittest.TestCase):
     """Bit errors on the modelled UART: the tool repeats with the same seq and the command runs only once."""
 

@@ -8,6 +8,11 @@
   s3_uart.py power [QDBM]          the S3's Wi-Fi power cap in 0.25 dBm (8..84) now, without a new image; shown in stat as txp=
   s3_uart.py restart               restart the S3 over the network, prints its new boot id
   s3_uart.py reboot                restart the LyraT (console command "reboot 1" through the relay)
+  s3_uart.py cmd u1reset [--ms N]  hardware reset of U1 by the S3 (U3): EN low N ms (200) on GPIO21, waits for its updater
+                                   (~12 s), app, self-test and PSRAM guard; exit 0 only with app, selftest=pass and PSRAM
+                                   path normal; works when U1 hangs and answers nothing (u1-audio-fix 007)
+  s3_uart.py cmd u1boot            U1 into its ROM download mode (GPIO0 low + EN pulse); for a future ROM flasher only,
+                                   U1 stays there until "cmd u1reset"
   s3_uart.py mode [phone|pc] [--force]   the LyraT's mode (goal 102, docs/DUAL_MODE.md): show it, or switch; exit 1
                                    when the LyraT refused (SCO open without --force, bad request)
 
@@ -184,6 +189,49 @@ class Channel:
             time.sleep(0.3)
         return None
 
+    def u1_reset(self, ms=200, wait=60.0, boot=False):
+        """Hardware reset of U1 through the S3's GPIO21 (EN) ("U1RST <ms>"; "U1BOOT" with GPIO0 low: ROM loader).
+        U1 starts in its updater (~12 s), then the app; this waits for the app and its self-test. Returns a dict:
+        code (0 pulsed, 1 a pulse was running, 2 bad value, None no answer), alive (a heartbeat of a U1 started after
+        the pulse), app (console says mode=app), selftest ("pass", "wait", ...), psram (guard path, "normal" is good),
+        s (seconds until the app passed or the wait ended). alive/app are None with boot or wait=0. u1-audio-fix 007."""
+        before = self.query() or {}
+        word = "U1BOOT" if boot else "U1RST %d" % ms
+        got = self._ask(word, lambda d: d.startswith(word.split()[0].encode() + b" "), timeout=1.0, tries=2)
+        code = int(got.split()[2]) if got else None
+        t0 = time.monotonic()
+        result = {"code": code, "alive": None, "app": None, "selftest": None, "psram": None, "s": None, "u1rst": None}
+        if code not in (0, 1) or boot or wait <= 0:
+            result["u1rst"] = (self.query() or {}).get("u1rst")
+            return result
+        time.sleep(ms / 1000.0 + 0.3)
+        hb_before = before.get("hb", 0)
+        result["alive"] = result["app"] = False
+        while time.monotonic() - t0 < wait:
+            if not result["alive"]:
+                q = self.query()
+                if q:
+                    result["u1rst"] = q.get("u1rst")
+                    up = q.get("lyrat_up_s", -1)
+                    fresh = 0 <= q.get("last_frame_ms", -1) < 3000
+                    # a new heartbeat with a small uptime: the U1 that answers now started after the pulse
+                    result["alive"] = fresh and q.get("hb", 0) > hb_before and 0 <= up <= time.monotonic() - t0 + 2
+            else:
+                r = self.command("ota", retries=1)
+                text = r["text"] or ""
+                m = re.search(r"selftest=(\w+)", text)
+                result["app"] = r["status"] == ST_OK and "mode=app" in text
+                result["selftest"] = m.group(1) if m else None
+                if result["app"] and result["selftest"] in ("pass", "fail"):
+                    break
+            time.sleep(0.5)
+        if result["app"]:
+            r = self.command("psram", retries=2)
+            m = re.search(r"PSRAM guard: (?:path=)?(\w+)", r["text"] or "")
+            result["psram"] = m.group(1) if m else None
+        result["s"] = round(time.monotonic() - t0, 1)
+        return result
+
     def raw(self, data):
         """Bytes onto the line toward the LyraT; returns how many the S3 took, -1 with its TX off."""
         got = self._ask("UW " + data.hex(), lambda d: d.startswith(b"UW "))
@@ -310,6 +358,8 @@ def main():
     sub.add_parser("query")
     p = sub.add_parser("cmd")
     p.add_argument("text")
+    p.add_argument("--ms", type=int, default=200, help="u1reset: EN low this long (20..2000)")
+    p.add_argument("--wait", type=float, default=60.0, help="u1reset: seconds to wait for the app of U1, 0 none")
     p = sub.add_parser("tx")
     p.add_argument("mode", choices=["0", "1", "A"])
     p = sub.add_parser("power")
@@ -334,6 +384,11 @@ def main():
         return 2
     if args.action == "query":
         print(json.dumps(channel.query()))
+    elif args.action == "cmd" and args.text.strip() in ("u1reset", "u1boot"):
+        got = channel.u1_reset(args.ms, args.wait, boot=args.text.strip() == "u1boot")
+        print(json.dumps(got))
+        good = got["alive"] is None or (got["app"] and got["selftest"] == "pass" and got["psram"] in ("normal", "off"))
+        return 0 if got["code"] in (0, 1) and good else 1
     elif args.action == "cmd":
         got = channel.command(args.text)
         print(redact(got["text"] or ""))

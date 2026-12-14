@@ -37,6 +37,14 @@
 //                        (goal 100: the LyraT's Bluetooth with no 2.4 GHz transmitter next to it). "UO <s> <err>": 0
 //                        going off, 1 bad value, 2 already off, 3 no Wi-Fi in this build. Nothing is heard meanwhile
 //                        (no log, no commands). Guard (#001): no IP <s> + 90 s after the command restarts the board
+//   U1RST [<ms>]         reset U1 of variant D: its EN low for <ms> (default 200, 20..2000) through GPIO21 (wire EN1,
+//                        R10), GPIO0 of U1 left alone, so U1 starts its app as usual. "U1RST <ms> 0" pulsing, "U1RST <ms>
+//                        1" a pulse already running, 2 bad value (u1-audio-fix 007)
+//   U1BOOT               U1 into its ROM download mode: GPIO47 (wire B01, R11, U1 GPIO0) low, EN pulse, GPIO0 held
+//                        U1BOOT_HOLD_MS after EN rises. For a future ROM flasher only; U1 stays in the loader until
+//                        U1RST. "U1BOOT <ms> 0|1"
+//                        Both pins are inputs without pulls at rest and only ever pulled low (open drain): the EN button
+//                        of U1 and its own start are not disturbed, and a restart of this board releases them.
 //
 // Stream packet, little endian, PCM 16 bit after the header (version 2: the blocks of s3_codec.h instead):
 //   0  'S' '3'   2  version   3  stream (0 call, 1 mic)   4  u32 seq (per stream, since boot)
@@ -110,6 +118,14 @@ static const char *TAG = "s3eth";
 #define PIN_I2S_ASDOUT  GPIO_NUM_18
 #define PIN_UART_TX     GPIO_NUM_1     // an input unless the UART task made it an output
 #define PIN_UART_RX     GPIO_NUM_2     // always an input
+
+// Remote reset of U1 (u1-audio-fix 007). GPIO47 is in the 1.8 V domain of the N16R16VA: it is only ever pulled low.
+#define PIN_U1_EN       GPIO_NUM_21
+#define PIN_U1_IO0      GPIO_NUM_47
+#define U1RST_MS_DEFAULT 200
+#define U1RST_MS_MIN    20
+#define U1RST_MS_MAX    2000
+#define U1BOOT_HOLD_MS  100
 
 #define PIN_ETH_MISO    GPIO_NUM_12
 #define PIN_ETH_MOSI    GPIO_NUM_11
@@ -625,10 +641,78 @@ static void restart_later(void)
     esp_timer_start_once(timer, RESTART_DELAY_MS * 1000ULL);
 }
 
-// Handles the control words of the request port; false when the text is not one of them.
+// U1 reset lines: inputs without pulls at rest, low only during a pulse. The timer callback releases EN, then IO0.
+static esp_timer_handle_t s_u1_timer;
+static volatile int s_u1_phase;        // 0 idle, 1 EN low, 2 EN released and IO0 still low (U1BOOT)
+static volatile uint32_t s_u1_resets, s_u1_boots;
+
+static void u1_pin_release(gpio_num_t pin)
+{
+    gpio_set_direction(pin, GPIO_MODE_INPUT);
+    gpio_set_pull_mode(pin, GPIO_FLOATING);
+}
+
+static void u1_pin_low(gpio_num_t pin)
+{
+    gpio_set_level(pin, 0);            // the output latch first, so the pin never shows a high
+    gpio_set_direction(pin, GPIO_MODE_INPUT_OUTPUT_OD);
+    gpio_set_level(pin, 0);
+}
+
+static void u1_pins_init(void)
+{
+    gpio_config_t cfg = {
+        .pin_bit_mask = (1ULL << PIN_U1_EN) | (1ULL << PIN_U1_IO0),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&cfg);
+}
+
+static volatile bool s_u1_boot_mode;   // the running pulse is U1BOOT: IO0 stays low a while after EN
+
+static void u1_timer_fire(void *arg)
+{
+    if (s_u1_phase == 1) {
+        u1_pin_release(PIN_U1_EN);
+        if (s_u1_boot_mode) {
+            s_u1_phase = 2;            // U1 samples GPIO0 as EN rises; keep it low a little longer
+            esp_timer_start_once(s_u1_timer, U1BOOT_HOLD_MS * 1000ULL);
+            return;
+        }
+    }
+    u1_pin_release(PIN_U1_IO0);        // a no-op after U1RST: IO0 was never driven
+    s_u1_phase = 0;
+}
+
+// Starts a pulse; 0 started, 1 one is running, 2 bad value or no timer.
+static int u1_pulse(int ms, bool boot)
+{
+    if (ms < U1RST_MS_MIN || ms > U1RST_MS_MAX) return 2;
+    if (!s_u1_timer) {
+        const esp_timer_create_args_t args = {.callback = u1_timer_fire, .name = "u1rst"};
+        if (esp_timer_create(&args, &s_u1_timer) != ESP_OK) return 2;
+    }
+    if (s_u1_phase != 0) return 1;
+    s_u1_boot_mode = boot;
+    s_u1_phase = 1;
+    if (boot) {
+        u1_pin_low(PIN_U1_IO0);
+        s_u1_boots++;
+    } else {
+        s_u1_resets++;
+    }
+    u1_pin_low(PIN_U1_EN);
+    esp_timer_start_once(s_u1_timer, ms * 1000ULL);
+    ESP_LOGW(TAG, "%s: U1 EN low for %d ms", boot ? "U1BOOT" : "U1RST", ms);
+    return 0;
+}
+
 static bool ctl_request(char *text, int n, const struct sockaddr_in *from, socklen_t from_len, int sock)
 {
-    static char reply[560];    // UQ is the longest, about 470 with the goal 112 counters
+    static char reply[640];    // UQ is the longest, about 530 with the goal 112 and 007 counters
     static uint8_t frame[CTL_MAX_FRAME];
     int len = -1;
     if (strncmp(text, "UC ", 3) == 0) {
@@ -679,6 +763,11 @@ static bool ctl_request(char *text, int n, const struct sockaddr_in *from, sockl
     } else if (strncmp(text, "UO ", 3) == 0) {
         int seconds = atoi(text + 3);
         len = snprintf(reply, sizeof(reply), "UO %d %d", seconds, wifi_off_for(seconds));
+    } else if (strcmp(text, "U1RST") == 0 || strncmp(text, "U1RST ", 6) == 0) {
+        int ms = text[5] == ' ' ? atoi(text + 6) : U1RST_MS_DEFAULT;
+        len = snprintf(reply, sizeof(reply), "U1RST %d %d", ms, u1_pulse(ms, false));
+    } else if (strcmp(text, "U1BOOT") == 0) {
+        len = snprintf(reply, sizeof(reply), "U1BOOT %d %d", U1RST_MS_DEFAULT, u1_pulse(U1RST_MS_DEFAULT, true));
     } else if (strcmp(text, "UI") == 0) {
         len = wifi_info(reply, sizeof(reply));
     } else if (strcmp(text, "UQ") == 0) {
@@ -687,12 +776,14 @@ static bool ctl_request(char *text, int n, const struct sockaddr_in *from, sockl
             "{\"fw\":\"s3tap\",\"boot\":%u,\"up_ms\":%lld,\"pins_ok\":%d,\"tx_mode\":%d,\"tx_on\":%d,\"tx_edges\":%" PRIu32
             ",\"baud\":%d,\"rx_level\":%d,\"tx_level\":%d,\"rx_bytes\":%" PRIu32 ",\"frames\":%" PRIu32 ",\"bad_hdr\":%" PRIu32
             ",\"bad_crc\":%" PRIu32 ",\"trunc\":%" PRIu32 ",\"noise\":%" PRIu32 ",\"replies\":%" PRIu32 ",\"sent\":%" PRIu32
-            ",\"refused\":%" PRIu32 ",\"hb\":%" PRIu32 ",\"last_frame_ms\":%lld,\"lyrat_up_s\":%" PRId64 ",\"lyrat_flags\":%d,\"sent_rx\":%" PRIu32 ",\"sent_udp\":%" PRIu32 ",\"sent_fail\":%" PRIu32 "}",
+            ",\"refused\":%" PRIu32 ",\"hb\":%" PRIu32 ",\"last_frame_ms\":%lld,\"lyrat_up_s\":%" PRId64 ",\"lyrat_flags\":%d,\"sent_rx\":%" PRIu32 ",\"sent_udp\":%" PRIu32 ",\"sent_fail\":%" PRIu32
+            ",\"u1rst\":%" PRIu32 ",\"u1boot\":%" PRIu32 ",\"u1_en\":%d,\"u1_io0\":%d}",
             s_boot_id, now / 1000, s_pins_ok, s_tx_mode, s_tx_on, s_ctl_tx_edges, s_ctl_baud, gpio_get_level(PIN_UART_RX),
             gpio_get_level(PIN_UART_TX), s_ctl_rx_bytes, s_ctl_parser.frames, s_ctl_parser.bad_header, s_ctl_parser.bad_crc,
             s_ctl_parser.truncated, s_ctl_parser.noise, s_ctl_replies, s_ctl_cmds_sent, s_ctl_refused, s_ctl_hb,
             s_last_frame_us ? (now - s_last_frame_us) / 1000 : -1LL, s_have_hb ? (int64_t)s_last_hb.up_s : -1LL,
-            s_have_hb ? s_last_hb.flags : -1, s_sent_rx, s_sent_udp, s_sent_fail);
+            s_have_hb ? s_last_hb.flags : -1, s_sent_rx, s_sent_udp, s_sent_fail, s_u1_resets, s_u1_boots,
+            gpio_get_level(PIN_U1_EN), gpio_get_level(PIN_U1_IO0));
     } else {
         return false;
     }
@@ -1038,6 +1129,7 @@ void app_main(void)
     s_peer_lock = xSemaphoreCreateMutex();
     configASSERT(s_tx_lock && s_peer_lock);
     pins_to_safe_inputs();
+    u1_pins_init();
     s_boot_id = (uint16_t)esp_random();
     s3_log_init(s_boot_id);     // from here every log line also waits in the ring for the PC
 

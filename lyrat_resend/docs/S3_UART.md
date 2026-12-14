@@ -62,6 +62,8 @@ The answer goes to the source port of the request.
 | `UW <hex>` | Raw bytes to the LyraT, for tests | `UW <n>`, -1 with the TX off |
 | `UX <boot>` | Restart of the S3 in 0.5 s, only when `<boot>` is its boot id (goal 093) | `UX <boot> 1`; `UX <boot> 0` for another boot id: a repeat after the restart does nothing |
 | `UP [<qdbm>]` | Wi-Fi transmit power cap in 0.25 dBm, 8..84, until the next start; without a value only read (goal 093) | `UP <cap now> <esp_err>`; -1 in a build without Wi-Fi. The `stat` line shows it as `txp=` |
+| `U1RST [<ms>]` | Reset of U1 (variant D): its EN low for `<ms>` (200 by default, 20..2000) through U3 GPIO21 (wire EN1, R10). GPIO0 of U1 is left alone, so U1 starts its app as usual (u1-audio-fix 007) | `U1RST <ms> 0` pulsing; 1 a pulse is running; 2 bad value |
+| `U1BOOT` | U1 into its ROM download mode: U3 GPIO47 (wire B01, R11, U1 GPIO0) low, EN pulse 200 ms, GPIO0 held 100 ms more. For a future ROM flasher only; U1 stays in the loader until `U1RST` | `U1BOOT 200 0\|1` |
 
 The PC repeats a `UC` on a timeout with the same seq. There is no authentication: anything in the local network can send these,
 the same as for the streams.
@@ -82,6 +84,21 @@ Two modes (goal 102, `DUAL_MODE.md`): `mode` shows `mode=phone|pc src=nvs|build 
 
 Noise suppression of the microphone: `ns off|sns|web0|web1|web2` switches the mode with the channel open, the reply is `ns = <mode>`, status 1 for a name that does not exist. It takes effect on the next frame, with a fade of 5 ms on both sides. `status` shows `ns=<asked> applied=<running> switches=<count>` and the time of a frame. `nscal` makes `sns` take a new noise profile. `cpu` prints the load of every task since its last call. Anyone in the local network can send these, as all commands here. How to compare the modes by ear: `VOICE_CHECK.md`.
 
+## Remote reset of U1 (u1-audio-fix 007)
+
+U3 (`s3_eth_bridge`, build `--hw d`) holds GPIO21 (EN1 to U1 EN through R10) and GPIO47 (B01 to U1 GPIO0 through R11) as
+inputs without pulls at all times, and pulls one low only during a `U1RST` / `U1BOOT` pulse (open drain: the output latch
+is set to 0 before the pin becomes an output, it never drives high). So the EN button of U1 and its own start are not
+disturbed, and a restart or an update of U3 releases both lines (at reset every S3 pin is an input). GPIO47 is in the 1.8 V
+domain of the N16R16VA: it may only ever pull low. `UQ` counts the pulses (`u1rst`, `u1boot`) and shows the level of both
+lines (`u1_en`, `u1_io0`; 1 at rest).
+
+When to use it: U1 hangs and answers nothing (`UC` gets `no_tx`: no frame from U1 for 5 s), e.g. a console task starved.
+`s3_uart.py cmd u1reset [--ms N] [--wait S]` sends `U1RST`, then waits until U1 sends heartbeats again with an uptime
+that started after the pulse (JSON: `code`, `alive`, `s`, `u1rst`; exit 0 only when U1 came back). `api_check.py` does the
+same by itself when U1 is silent for more than `--autoreset-after` s (10) and prints the row `U1 auto reset`; `--no-autoreset`
+turns it off. A reset of U1 drops a call: never during one. `cmd u1boot` is not for normal use.
+
 ## Sent audio (goal 112)
 
 `senttap on [S]` (default 600 s, at most 3600; `off`; no word shows the counters) makes the LyraT copy every mSBC frame it
@@ -97,6 +114,7 @@ call and writes `_sent.wav` (`tools/bench/sent_tap.py`, decoder `tools/bench/msb
 ## Tools
 
 - `tools/bench/s3_uart.py`: `query`, `cmd "tone 1"`, `tx 0|1|A`, `power [QDBM]`, `restart` (the S3), `reboot` (the LyraT),
+  `cmd u1reset` / `cmd u1boot` (hardware reset of U1 through U3, above; `Channel.u1_reset()`),
   `linecheck` (both directions at 9600, GPIO1 stays an input until the LyraT was read; the one check that needs the LyraT's
   USB console: it checks the line the network console rides on).
 - `tools/bench/console.py`: the LyraT's (or the S3's) console over the network for every bench tool, `NetWatch`.
