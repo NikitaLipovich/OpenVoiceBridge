@@ -18,7 +18,7 @@ It stops 10 s after the channel closed, on Enter or on Ctrl+C.
 
 Files in goals_harness/bench_runs/calls/<stamp>/, outside git (R6):
   <stamp>_down.wav   what the phone sends to the headphones: the other party. 16 kHz mono
-  <stamp>_up.wav     the headset mic line before the board's processing (both ADC channels averaged, as the board does)
+  <stamp>_up.wav     the headset mic line before the board's processing (slot M: L + R in one channel, U1 has its MEMS mic in one slot; before u1-audio-fix 001 L and R were averaged, 6 dB lower)
   <stamp>_both.wav   stereo, left down, right up, aligned in time
   <stamp>_sent.wav   what the LyraT sent to the phone: its mSBC frames after the board's processing, before the air, decoded
                      (goal 112, sent_tap.py: `senttap` on the LyraT, UDP 5009 from the S3); lost frames are silence

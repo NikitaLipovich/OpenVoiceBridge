@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Record the board's UDP audio streams into WAV files: duplicates removed, losses counted.
 
-  udp_record.py --tap [--seconds N] [--out DIR] [--slots L,LR] [--forward HOST:PORT,HOST:PORT]
+  udp_record.py --tap [--seconds N] [--out DIR] [--slots L,M] [--raw] [--forward HOST:PORT,HOST:PORT]
   udp_record.py --receive PORT,PORT [--seconds N] [--idle-exit S] --out DIR
   udp_record.py --seconds N --out DIR [--ports 5004,5005]
 
@@ -13,6 +13,11 @@ mu-law stream of a LyraT that has Wi-Fi, firmware before goal 044.
 --forward gives the live stream to a second consumer while recording, a translator for instance: the first copy of each
 packet goes out as it arrives, unchanged and still with its S3 header (docs/S3_TAP.md), the call to the first address and
 the mic to the second. A consumer that is absent or slow costs the recording nothing: the send does not wait.
+
+u1-audio-fix 001: the S3's Wi-Fi did not carry the PCM of both lines (send_fail on the board), so TapRecorder asks for
+lossless coded packets ("TAP1 <call> <mic> Z", version 2, s3_codec.py) and turns each into version 1 at arrival: the
+journal, --forward and on_packet see the old format. The mic slot M is L + R in one channel. An S3 before that answers
+ok 0 and is asked the old way (M as LR, no Z). --raw asks for the PCM as before.
 
 TapRecorder finds the board by itself: it broadcasts "TAP1 <call> <mic>" to port 5006 once a second and turns to
 unicast as soon as a stream arrives, returning to broadcast when the stream stops, so a restarted board needs no
@@ -63,6 +68,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from benchlib import bench_port, run_dir  # noqa: E402
+import s3_codec  # noqa: E402
 
 RATE = 16000
 PROGRESS_S = 30.0
@@ -188,6 +194,7 @@ class UdpRecorder:
 
 TAP_MAGIC = b"S3"
 TAP_VERSION = 1
+TAP_VERSIONS = (1, 2)      # 2: coded payload (s3_codec.py), turned into 1 at arrival
 TAP_HEADER = 24
 TAP_REQUEST_PORT = bench_port(5006)
 TAP_REQUEST_S = 1.0
@@ -366,17 +373,21 @@ class _TapStream:
 
 class TapRecorder:
     def __init__(self, slots=("L", "L"), board=None, forward=None, listen_only=False, ports=None, journal_dir=None,
-                 bus_gap_s=None, on_packet=None):
+                 bus_gap_s=None, on_packet=None, coded=True):
         """forward: {"call": (host, port), "mic": (host, port)}. listen_only: never talk to the board, take what
         arrives on ports ({"call": port, "mic": port}): the far end of someone else's forward. journal_dir, bus_gap_s: see
-        the top of this file."""
+        the top of this file. coded: ask for the lossless coded packets ("Z", u1-audio-fix 001); an S3 that refuses the
+        request (firmware before it: ok 0) is asked again the old way, with M as LR."""
         self.journal = None
         self.journal_error = None
         self.journal_flushed = self.journal_synced = 0.0
         if journal_dir:
             Path(journal_dir).mkdir(parents=True, exist_ok=True)
             self.journal = open(Path(journal_dir) / JOURNAL_NAME, "ab")
-        self.request = ("TAP1 %s %s" % tuple(slots)).encode()
+        self.slots = tuple(slots)
+        self.request = ("TAP1 %s %s%s" % (self.slots + (" Z" if coded else "",))).encode()
+        self.legacy = False          # the S3 refused the new request words: asking the old way
+        self.decode_errors = 0
         # Known address (argument or BENCH_S3_ADDR): always unicast to it; None: find the board by broadcast.
         self.board = board or os.environ.get("BENCH_S3_ADDR") or None
         self.fixed_board = bool(self.board)
@@ -452,7 +463,12 @@ class TapRecorder:
                     continue
                 if s in self.socks:
                     name = self.socks[s]
-                    if data[:2] == TAP_MAGIC and data[2] == TAP_VERSION and len(data) > TAP_HEADER:
+                    if data[:2] == TAP_MAGIC and data[2] in TAP_VERSIONS and len(data) > TAP_HEADER:
+                        try:
+                            data = s3_codec.to_v1(data)
+                        except ValueError:
+                            self.decode_errors += 1
+                            continue
                         self.board = sender[0]
                         stream = TAP_STREAMS.get(data[3], name)
                         first = self.streams[stream].add(data, now)
@@ -468,11 +484,18 @@ class TapRecorder:
                     self.replies += 1
                     try:
                         self.board_status = json.loads(data.decode("ascii", "replace"))
+                        if self.board_status.get("ok") == 0 and not self.legacy:
+                            self._go_legacy()
                         self.board = sender[0]
                         if self.asked_at is not None:
                             self.reply_marks.append((self.asked_at, now, self.board_status))
                     except ValueError:
                         pass
+
+    def _go_legacy(self):
+        """The S3 refused "M" or "Z": an older firmware. The request of before u1-audio-fix 001."""
+        self.legacy = True
+        self.request = ("TAP1 %s %s" % tuple("LR" if s == "M" else s for s in self.slots)).encode()
 
     def _journal_add(self, data, at):
         """An error here must not stop the recording in memory: the journal only guards against a dead process."""
@@ -560,7 +583,8 @@ class TapRecorder:
         out_dir = Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         summary = {"requests": self.requests, "broadcasts": self.broadcasts, "replies": self.replies,
-                   "board_status": self.board_status}
+                   "board_status": self.board_status, "request": getattr(self, "request", b"").decode(),
+                   "decode_errors": getattr(self, "decode_errors", 0)}
         if self.forward:
             summary["forward"] = {name: {"target": "%s:%d" % target, "forwarded": self.forwarded[name],
                                          "failed": self.forward_failed[name]} for name, target in self.forward.items()}
@@ -641,8 +665,10 @@ def main():
     ap.add_argument("--out", help="directory; with --tap the default is <bench runs>/record/<stamp>")
     ap.add_argument("--ports", default="%d,%d" % (bench_port(5004), bench_port(5005)))
     ap.add_argument("--tap", action="store_true", help="take the PCM streams of the S3-ETH board")
-    ap.add_argument("--slots", default="L,LR", help="--tap: slots of the call and mic lines: L, R or LR. The call has the "
-                                                    "same samples in both slots, the mic has two different channels")
+    ap.add_argument("--slots", default="L,M", help="--tap: slots of the call and mic lines: L, R, LR or M (L + R in one "
+                                                   "channel: U1's microphone is in one slot, the other is 0). The call has "
+                                                   "the same samples in both slots")
+    ap.add_argument("--raw", action="store_true", help="--tap: PCM packets as before, without the lossless coding")
     ap.add_argument("--forward", help="--tap: HOST:PORT,HOST:PORT of a second consumer, call then mic")
     ap.add_argument("--receive", help="PORT,PORT, call then mic: be the second consumer of a --forward")
     ap.add_argument("--idle-exit", type=float, help="--receive: stop this long after the last packet")
@@ -652,7 +678,7 @@ def main():
     if args.tap:
         forward = parse_forward(args.forward) if args.forward else None
         out = Path(args.out) if args.out else run_dir("record")
-        rec = TapRecorder(tuple(args.slots.split(",")), forward=forward).start()
+        rec = TapRecorder(tuple(args.slots.split(",")), forward=forward, coded=not args.raw).start()
         print("recording to %s, %s" % (out, "Ctrl+C stops" if args.seconds is None else "%g s" % args.seconds), flush=True)
         wait_recording(rec, args.seconds)
         summary = rec.stop().save(out)

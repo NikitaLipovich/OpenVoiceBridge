@@ -1,4 +1,4 @@
-idf_component_register(SRCS "main.c" "s3_ota.c" "s3_dbglog.c"
+idf_component_register(SRCS "main.c" "s3_ota.c" "s3_dbglog.c" "s3_codec.c"
                             "../../lyrat_resend/main/ota_link.c" "../../lyrat_resend/main/ota_sha256.c"
                             "../../lyrat_resend/main/dbg_log.c"
                        PRIV_INCLUDE_DIRS "../../lyrat_resend/main"

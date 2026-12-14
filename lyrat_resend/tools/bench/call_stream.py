@@ -569,7 +569,7 @@ def serve(args):
     from udp_record import TapRecorder
     server = PcmServer(args.pcm_port)
     meter, latency = LiveMeter(), LatencyStats()
-    rec = TapRecorder(("L", "LR"))
+    rec = TapRecorder(("L", "M"))
     pipe = LivePipeline([server, meter, latency], hold_s=args.hold_ms / 1000.0, clock=ClockModel(rec))
     rec.on_packet = pipe.on_packet
     pipe.start()

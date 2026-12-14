@@ -11,7 +11,7 @@ reduces before it is written or shown.
 
 Files in bench_runs/call/<stamp>/ or --out, outside git:
   call.wav             DSDIN, what the phone sends to the headphones: the other party. 16 kHz, mono
-  mic.wav              ASDOUT, the codec's line, before any processing of the board: the owner. 16 kHz, two channels
+  mic.wav              ASDOUT, the codec's line, before any processing of the board: the owner. 16 kHz, one channel (slot M: L + R; two before u1-audio-fix 001)
   call_summary.json    the numbers below; output.txt what was printed
   serial.log           the LyraT console, reduced; tap.json the numbers of the streams
   packets.journal      every packet as it arrived, flushed each second; removed once the files are written
@@ -47,7 +47,7 @@ from console import open_watch, usb_mode  # noqa: E402
 from serial_watch import SerialWatch  # noqa: E402
 from udp_record import JOURNAL_NAME, MIC_FLOOR_WARN, RATE, TapRecorder, floor_too_high  # noqa: E402
 
-SLOTS = ("L", "LR")
+SLOTS = ("L", "M")         # u1-audio-fix 001: the mic as one channel (U1: one MEMS mic, the other slot 0)
 GRACE_S = 10.0              # a short re-route of the audio during a call must not end the recording
 GRACE_AFTER_FAULT_S = 40.0  # a LyraT back after a reset gets the channel of a running call back by itself, boot and SLC take about 15 s
 BUS_GAP_S = 1.0

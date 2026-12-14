@@ -51,6 +51,7 @@ import otahost  # noqa: E402
 import images  # noqa: E402
 import upd_sim  # noqa: E402
 from benchlib import port_offset  # noqa: E402
+import s3_codec  # noqa: E402
 
 S3_MAIN = REPO / "s3_eth_bridge" / "main" / "main.c"
 S3_DBGLOG = REPO / "s3_eth_bridge" / "main" / "s3_dbglog.c"
@@ -127,7 +128,7 @@ STATUS_S = D["STATUS_MS"] / 1000.0
 TX_RELEASE_S = D["CTL_TX_RELEASE_MS"] / 1000.0
 TX_OFF, TX_ON, TX_AUTO = D["TX_MODE_OFF"], D["TX_MODE_ON"], D["TX_MODE_AUTO"]
 ST_OK, ST_UNKNOWN, ST_BAD, ST_NO_TX = 0, 1, 2, D["CTL_ST_NO_TX"]
-SLOTS = {"L": 0, "R": 1, "LR": 2}
+SLOTS = {"L": 0, "R": 1, "LR": 2, "M": 3}    # M: L + R in one channel (u1-audio-fix 001)
 T = {m.group(1): int(m.group(2)) for m in re.finditer(r"CTL_T_(\w+)\s*=\s*(\d+)", CTL_HEADER.read_text(encoding="utf-8"))}
 
 
@@ -332,6 +333,8 @@ class Stream:
 
 
 class Sim(s3_emu.Emulator):
+    coded = False                   # the last TAP1 asked for coded packets ("Z", version 2, s3_codec.py)
+
     def __init__(self, args):
         super().__init__(args)
         self.host = args.host
@@ -487,7 +490,7 @@ class Sim(s3_emu.Emulator):
         part = lambda s: {"frames": s.total - (self.mic_frame_offset if s.stream == 1 else 0), "sent": s.sent, "send_fail": s.send_fail, "ovf": s.overflows,  # noqa: E731
                           "timeouts": s.timeouts}
         return {"fw": "s3tap", "ok": int(ok), "boot": self.s3.boot, "up_ms": int((time.monotonic() - self.started) * 1000),
-                "pins_ok": 1, "call": part(c), "mic": part(m)}
+                "pins_ok": 1, "codec": int(self.coded), "call": part(c), "mic": part(m)}
 
     def handle_tap(self, data, peer):
         if not self.s3.up():
@@ -504,8 +507,9 @@ class Sim(s3_emu.Emulator):
             ok = True
         elif words[0] == "TAP1":
             fields = words[1:3]
-            ok = len(fields) != 1 and all(f in SLOTS for f in fields)
+            ok = len(fields) != 1 and all(f in SLOTS for f in fields) and words[3:] in ([], ["Z"])
             if ok:
+                self.coded = words[3:] == ["Z"]
                 if fields:
                     self.streams[0].slots, self.streams[1].slots = SLOTS[fields[0]], SLOTS[fields[1]]
                 else:
@@ -518,7 +522,9 @@ class Sim(s3_emu.Emulator):
 
     def packet(self, s, pcm):
         channels = 2 if s.slots == 2 else 1
-        if channels == 1:
+        if s.slots == 3:
+            samples = [max(-32768, min(32767, p[0] + p[1])) for p in pcm]
+        elif channels == 1:
             samples = [p[s.slots] for p in pcm]
         else:
             samples = [v for p in pcm for v in p]
@@ -526,8 +532,11 @@ class Sim(s3_emu.Emulator):
         s.seq += 1
         # The mic's I2S channel starts after the call's on the board: its counter is behind by mic_frame_offset.
         first = (s.total - len(pcm) - (self.mic_frame_offset if s.stream == 1 else 0)) & 0xFFFFFFFF
-        head = struct.pack("<2sBBIIHBBII", b"S3", D["PACKET_VERSION"], s.stream, seq, first, self.s3.boot, channels,
+        version = D["PACKET_CODED"] if self.coded else D["PACKET_VERSION"]
+        head = struct.pack("<2sBBIIHBBII", b"S3", version, s.stream, seq, first, self.s3.boot, channels,
                            len(pcm) // 8, s.overflows, s.send_fail)
+        if self.coded:
+            return head + s3_codec.encode(samples, channels)
         return head + struct.pack("<%dh" % len(samples), *samples)
 
     def stream_step(self):
@@ -634,6 +643,7 @@ class Sim(s3_emu.Emulator):
         return ("stat up=%d eth=ok link=1 ip=%s dsdin rate=%d peak=8000/8000 asdout rate=%d peak=8000/8000 "
                 "timeouts=%d/%d ovf=%d/%d send_fail=%d/%d sent=%d/%d streaming=%d pins_ok=1 uart tx=%d rx=%d "
                 "frames=%d bad=%d/%d lrelay_lost=0 selftest=%s net=wifi rssi=-52 txp=%d"
+                " txq=0/65536 retry=0 full=0 old=0 errno=0 sentudp=0/0"
                 % (int(time.monotonic() - self.started), self.host, RATE, RATE, c.timeouts, m.timeouts, c.overflows,
                    m.overflows, c.send_fail, m.send_fail, c.sent, m.sent, streaming, int(self.tx_on()),
                    cnt["frames"] * 16, cnt["frames"], cnt["bad_header"], cnt["bad_crc"], self.s3.selftest, self.txp))

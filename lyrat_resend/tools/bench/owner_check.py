@@ -558,12 +558,12 @@ def step_mic(args):
     if args.simulate_noise:
         step.say("КОНТРОЛЬ: вместо S3 шум на этом ПК. Звук не воспроизводится.")
         noise_source(6105, args.seconds + 2)
-        rec = TapRecorder(("L", "LR"), listen_only=True, ports={"call": 6104, "mic": 6105}).start()
+        rec = TapRecorder(("L", "M"), listen_only=True, ports={"call": 6104, "mic": 6105}).start()
     elif args.control_no_stream:
         step.say("КОНТРОЛЬ: поток у S3 не запрашивается.")
-        rec = TapRecorder(("L", "LR"), listen_only=True).start()
+        rec = TapRecorder(("L", "M"), listen_only=True).start()
     else:
-        rec = TapRecorder(("L", "LR")).start()
+        rec = TapRecorder(("L", "M")).start()
     time.sleep(args.seconds)
     summary = rec.stop().save(temp)
     mic = summary["mic"]

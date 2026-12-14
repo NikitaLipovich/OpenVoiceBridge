@@ -12,8 +12,9 @@
 //
 // No address is built in. The PC sends "TAP1 <call> <mic>" to UDP port 5006, by broadcast until
 // it knows this board, and repeats it. The streams then go to the sender's address, ports 5004 (call) and
-// 5005 (mic), until no request came for LEASE_MS or "TAP0" arrives. <call> and <mic> pick the slots: L, R or
-// LR. Each request is answered on its source port with one line of JSON counters.
+// 5005 (mic), until no request came for LEASE_MS or "TAP0" arrives. <call> and <mic> pick the slots: L, R, LR or M
+// (one channel, L + R). "TAP1 <call> <mic> Z" asks for coded packets (version 2, s3_codec.h: lossless, about a quarter
+// of the bytes; u1-audio-fix 001). Each request is answered on its source port with one line of JSON counters.
 //
 // Updates over the network (UDP 5007, also of the LyraT through the UART) and the debug log of both boards (UDP 5008):
 // s3_ota.c and s3_dbglog.c, docs/OTA.md.
@@ -23,6 +24,7 @@
 //                        or 3 when the TX is off. The PC repeats on a timeout with the same seq, the LyraT then answers
 //                        from its copy without running the command again.
 //   UQ                   JSON counters of the UART, without starting the streams
+//   UI                   JSON of the Wi-Fi link: channel, second channel, bandwidth, protocols, RSSI
 //   UT 0|1|A             TX off, on, or following the LyraT (default)
 //   UB <baud>            baud rate of this end
 //   UW <hex>             raw bytes onto the line, for tests of the LyraT's parser; refused when the TX is off
@@ -36,7 +38,7 @@
 //                        going off, 1 bad value, 2 already off, 3 no Wi-Fi in this build. Nothing is heard meanwhile
 //                        (no log, no commands). Guard (#001): no IP <s> + 90 s after the command restarts the board
 //
-// Stream packet, little endian, PCM 16 bit after the header:
+// Stream packet, little endian, PCM 16 bit after the header (version 2: the blocks of s3_codec.h instead):
 //   0  'S' '3'   2  version   3  stream (0 call, 1 mic)   4  u32 seq (per stream, since boot)
 //   8  u32 frame of the first sample, counted from the start of this I2S channel
 //   12 u16 boot id   14 u8 channels   15 u8 frames/8   16 u32 I2S overflows   20 u32 send failures
@@ -69,12 +71,16 @@
 #include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
+#include "freertos/queue.h"
 #include "nvs_flash.h"
 #include "s3_link.h"
+#include "s3_codec.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "lwip/sockets.h"
+#include <errno.h>
 #include "soc/gpio_periph.h"
 #include "soc/gpio_reg.h"
 #include "soc/io_mux_reg.h"
@@ -130,8 +136,11 @@ static const char *TAG = "s3eth";
 #define LEASE_MS        5000
 #define HEADER_BYTES    24
 #define PACKET_VERSION  1
+#define PACKET_CODED    2              // the payload of s3_codec.h instead of the PCM, when the PC asked with "Z"
 
-typedef enum { SLOT_L = 0, SLOT_R = 1, SLOT_LR = 2 } slot_sel_t;
+// M: one channel, L + R with saturation. U1 of variant D has one MEMS microphone in one slot and exact zeros in the
+// other, so M is that microphone whichever slot it is wired to, at half the bytes of LR (u1-audio-fix 001).
+typedef enum { SLOT_L = 0, SLOT_R = 1, SLOT_LR = 2, SLOT_M = 3 } slot_sel_t;
 
 typedef struct {
     const char *name;
@@ -166,6 +175,7 @@ typedef struct {
 static listener_t s_call = {.name = "dsdin", .stream = 0, .port = PORT_CALL, .slots = SLOT_LR};
 static listener_t s_mic = {.name = "asdout", .stream = 1, .port = PORT_MIC, .slots = SLOT_LR};
 
+static volatile bool s_coded;         // the last TAP1 asked for coded packets
 static volatile uint32_t s_dest_ip;    // network order, 0 when nobody asked
 static volatile int64_t s_lease_until_us;
 static uint16_t s_boot_id;
@@ -260,12 +270,107 @@ static esp_err_t listener_init(listener_t *l, i2s_port_t port, gpio_num_t din)
     return i2s_channel_enable(l->rx);
 }
 
-static void listener_send(listener_t *l, int sock, uint8_t *packet, int16_t *pcm, size_t samples)
+// One sender for every stream packet (call, mic, sent). sendto() of lwIP never waits for the Wi-Fi driver: when its TX
+// buffers are taken it fails with ENOMEM, and before this the packet was gone (u1-audio-fix 001: 40 % of the call line
+// and 33 % of senttap lost, the radio of this board carrying less than the PCM of both lines and stopping for hundreds
+// of ms at times). Now the producers hand a copy of the packet to this task and go on at once; it sends in order and,
+// on ENOMEM, waits a tick and tries the same packet again until it is TXQ_MAX_AGE_MS old. A packet is lost only when
+// TXQ_BUDGET bytes already wait (coded packets: several seconds of both lines) or it got too old; both are send_fail.
+#define TXQ_ITEMS        256
+#define TXQ_BUDGET       (64 * 1024)
+#define TXQ_MAX_AGE_MS   2000
+#define TXQ_BYTES        (HEADER_BYTES + CTL_MAX_PAYLOAD)     // the largest packet: a senttap frame
+
+typedef struct {
+    int64_t at_us;
+    volatile uint32_t *sent, *fail;
+    uint16_t len, port;
+    uint8_t data[];
+} txq_item_t;
+
+static QueueHandle_t s_txq;
+static volatile uint32_t s_txq_bytes;      // waiting now
+static volatile uint32_t s_txq_full, s_txq_old, s_txq_retries, s_txq_peak, s_txq_errno;
+
+// Queues a copy of the packet; when it cannot wait, counts it as lost in *fail.
+static void txq_send(const uint8_t *data, size_t len, uint16_t port, volatile uint32_t *sent, volatile uint32_t *fail)
+{
+    txq_item_t *it = NULL;
+    if (s_txq && s_txq_bytes + len <= TXQ_BUDGET) it = malloc(sizeof(*it) + len);
+    if (!it) {
+        s_txq_full++;
+        __atomic_fetch_add(fail, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    it->at_us = esp_timer_get_time();
+    it->sent = sent;
+    it->fail = fail;
+    it->len = (uint16_t)len;
+    it->port = port;
+    memcpy(it->data, data, len);
+    uint32_t bytes = __atomic_add_fetch(&s_txq_bytes, (uint32_t)len, __ATOMIC_RELAXED);
+    if (xQueueSend(s_txq, &it, 0) != pdTRUE) {
+        __atomic_sub_fetch(&s_txq_bytes, (uint32_t)len, __ATOMIC_RELAXED);
+        free(it);
+        s_txq_full++;
+        __atomic_fetch_add(fail, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    if (bytes > s_txq_peak) s_txq_peak = bytes;
+}
+
+static void txq_task(void *arg)
+{
+    int sock = -1;
+    for (;;) {
+        txq_item_t *it;
+        if (xQueueReceive(s_txq, &it, portMAX_DELAY) != pdTRUE) continue;
+        if (sock < 0) sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        bool done = false;
+        while (sock >= 0 && s_dest_ip) {
+            struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(it->port)};
+            to.sin_addr.s_addr = s_dest_ip;
+            if (sendto(sock, it->data, it->len, MSG_DONTWAIT, (struct sockaddr *)&to, sizeof(to)) >= 0) {
+                done = true;
+                break;
+            }
+            int e = errno;
+            s_txq_errno = (uint32_t)e;
+            bool busy = e == ENOMEM || e == ENOBUFS || e == EAGAIN;
+            if (!busy || esp_timer_get_time() - it->at_us >= TXQ_MAX_AGE_MS * 1000LL) {
+                if (busy) s_txq_old++;
+                break;
+            }
+            s_txq_retries++;
+            vTaskDelay(1);
+        }
+        // The producers count their own losses into the same counters, from other tasks.
+        __atomic_fetch_add(done ? it->sent : it->fail, 1, __ATOMIC_RELAXED);
+        __atomic_sub_fetch(&s_txq_bytes, (uint32_t)it->len, __ATOMIC_RELAXED);
+        free(it);
+    }
+}
+
+static esp_err_t txq_init(void)
+{
+    s_txq = xQueueCreate(TXQ_ITEMS, sizeof(txq_item_t *));
+    if (!s_txq) return ESP_ERR_NO_MEM;
+    // Below the I2S tasks (10) on their core: draining the DMA ring always comes first.
+    return xTaskCreatePinnedToCore(txq_task, "udp_tx", 4096, NULL, 9, NULL, 1) == pdPASS ? ESP_OK : ESP_FAIL;
+}
+
+static void listener_send(listener_t *l, uint8_t *packet, int16_t *pcm, size_t samples, uint8_t *coded_buf)
 {
     slot_sel_t slots = l->slots;
+    bool coded = s_coded;
     size_t frames = samples / 2;
     size_t channels = slots == SLOT_LR ? 2 : 1;
-    if (channels == 1) {
+    if (slots == SLOT_M) {
+        for (size_t i = 0; i < frames; i++) {
+            int32_t v = (int32_t)pcm[i * 2] + pcm[i * 2 + 1];
+            pcm[i] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+        }
+    } else if (channels == 1) {
         for (size_t i = 0; i < frames; i++) pcm[i] = pcm[i * 2 + (slots == SLOT_R ? 1 : 0)];
     }
     uint32_t seq = l->seq++;
@@ -273,7 +378,7 @@ static void listener_send(listener_t *l, int sock, uint8_t *packet, int16_t *pcm
     uint32_t overflows = l->overflows, send_fail = l->send_fail;
     packet[0] = 'S';
     packet[1] = '3';
-    packet[2] = PACKET_VERSION;
+    packet[2] = coded ? PACKET_CODED : PACKET_VERSION;
     packet[3] = l->stream;
     memcpy(packet + 4, &seq, 4);
     memcpy(packet + 8, &first, 4);
@@ -282,13 +387,15 @@ static void listener_send(listener_t *l, int sock, uint8_t *packet, int16_t *pcm
     packet[15] = (uint8_t)(frames / 8);
     memcpy(packet + 16, &overflows, 4);
     memcpy(packet + 20, &send_fail, 4);
-    struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(l->port)};
-    to.sin_addr.s_addr = s_dest_ip;
-    // Never block on the network: the DMA ring must keep being drained.
-    int rc = sendto(sock, packet, HEADER_BYTES + frames * channels * sizeof(int16_t), MSG_DONTWAIT,
-                    (struct sockaddr *)&to, sizeof(to));
-    if (rc < 0) l->send_fail++;
-    else l->sent++;
+    // Never block on the network: the DMA ring must keep being drained. The sender task takes it from here.
+    if (coded) {
+        memcpy(coded_buf, packet, HEADER_BYTES);
+        size_t len = HEADER_BYTES;
+        for (size_t c = 0; c < channels; c++) len += s3_codec_block(pcm + c, frames, channels, coded_buf + len);
+        txq_send(coded_buf, len, l->port, &l->sent, &l->send_fail);
+    } else {
+        txq_send(packet, HEADER_BYTES + frames * channels * sizeof(int16_t), l->port, &l->sent, &l->send_fail);
+    }
 }
 
 static void listener_task(void *arg)
@@ -298,11 +405,12 @@ static void listener_task(void *arg)
     uint8_t *packet = malloc(HEADER_BYTES + bytes);
     configASSERT(packet);
     int16_t *buf = (int16_t *)(packet + HEADER_BYTES);
+    uint8_t *coded_buf = malloc(HEADER_BYTES + 2 * (1 + 2 * DMA_FRAMES));    // worst case: two raw blocks
+    configASSERT(coded_buf);
 #if S3_BUS_SLOT_BITS == 32
     int32_t *words = malloc(bytes * 2);
     configASSERT(words);
 #endif
-    int sock = -1;      // created on first use: lwIP starts after these tasks
     for (;;) {
         size_t got = 0;
         // The timeout parameter is already in milliseconds.
@@ -328,11 +436,7 @@ static void listener_task(void *arg)
         l->peak_r = peak_r;
         l->frames += samples / 2;
         l->total_frames += samples / 2;
-        if (s_dest_ip && esp_timer_get_time() < s_lease_until_us) {
-            if (sock < 0) sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-            if (sock >= 0) listener_send(l, sock, packet, buf, samples & ~(size_t)1);
-            else l->send_fail++;
-        }
+        if (s_dest_ip && esp_timer_get_time() < s_lease_until_us) listener_send(l, packet, buf, samples & ~(size_t)1, coded_buf);
     }
 }
 
@@ -375,17 +479,11 @@ static volatile uint32_t s_sent_rx, s_sent_udp, s_sent_fail;
 static void sent_forward(const ctl_parser_t *p)
 {
     static uint32_t seq;
-    static int sock = -1;
-    static uint8_t packet[HEADER_BYTES + CTL_MAX_PAYLOAD];
     s_sent_rx++;
     if (!s_dest_ip || esp_timer_get_time() >= s_lease_until_us) return;
-    if (sock < 0) sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (sock < 0) {
-        s_sent_fail++;
-        return;
-    }
     uint16_t len = (uint16_t)ctl_frame_len(p);
     uint32_t n = seq++, at = s_mic.total_frames;
+    static uint8_t packet[HEADER_BYTES + CTL_MAX_PAYLOAD];
     memset(packet, 0, 16);
     packet[0] = 'S';
     packet[1] = '3';
@@ -396,10 +494,7 @@ static void sent_forward(const ctl_parser_t *p)
     memcpy(packet + 12, &s_boot_id, 2);
     memcpy(packet + 14, &len, 2);
     memcpy(packet + 16, ctl_frame_payload(p), len);
-    struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(PORT_SENT)};
-    to.sin_addr.s_addr = s_dest_ip;
-    if (sendto(sock, packet, 16 + len, MSG_DONTWAIT, (struct sockaddr *)&to, sizeof(to)) < 0) s_sent_fail++;
-    else s_sent_udp++;
+    txq_send(packet, 16 + len, PORT_SENT, &s_sent_udp, &s_sent_fail);
 }
 
 static void ctl_on_frame(const ctl_parser_t *p)
@@ -511,6 +606,7 @@ static int hex_value(char c)
 static int wifi_tx_power(void);
 static esp_err_t wifi_set_tx_power(int qdbm);
 static int wifi_off_for(int seconds);
+static int wifi_info(char *out, size_t cap);
 
 static void restart_now(void *arg)
 {
@@ -583,6 +679,8 @@ static bool ctl_request(char *text, int n, const struct sockaddr_in *from, sockl
     } else if (strncmp(text, "UO ", 3) == 0) {
         int seconds = atoi(text + 3);
         len = snprintf(reply, sizeof(reply), "UO %d %d", seconds, wifi_off_for(seconds));
+    } else if (strcmp(text, "UI") == 0) {
+        len = wifi_info(reply, sizeof(reply));
     } else if (strcmp(text, "UQ") == 0) {
         int64_t now = esp_timer_get_time();
         len = snprintf(reply, sizeof(reply),
@@ -607,6 +705,7 @@ static bool parse_slots(const char *text, slot_sel_t *out)
     if (strcmp(text, "L") == 0) *out = SLOT_L;
     else if (strcmp(text, "R") == 0) *out = SLOT_R;
     else if (strcmp(text, "LR") == 0) *out = SLOT_LR;
+    else if (strcmp(text, "M") == 0) *out = SLOT_M;
     else return false;
     return true;
 }
@@ -628,16 +727,18 @@ static void request_task(void *arg)
         if (n <= 0) continue;
         text[n] = 0;
         if (ctl_request(text, n, &from, from_len, sock)) continue;
-        char word[8] = {0}, call[4] = {0}, mic[4] = {0};
-        int fields = sscanf(text, "%7s %3s %3s", word, call, mic);
+        char word[8] = {0}, call[4] = {0}, mic[4] = {0}, codec[4] = {0};
+        int fields = sscanf(text, "%7s %3s %3s %3s", word, call, mic, codec);
         bool ok = false;
         if (strcmp(word, "TAP0") == 0) {
             s_dest_ip = 0;
             ok = true;
         } else if (strcmp(word, "TAP1") == 0) {
             slot_sel_t a = SLOT_LR, b = SLOT_LR;
-            ok = fields != 2 && (fields == 1 || (parse_slots(call, &a) && parse_slots(mic, &b)));
+            ok = fields != 2 && (fields == 1 || (parse_slots(call, &a) && parse_slots(mic, &b))) &&
+                 (fields < 4 || strcmp(codec, "Z") == 0);
             if (ok) {
+                s_coded = fields == 4;
                 if (s_dest_ip != from.sin_addr.s_addr) ESP_LOGI(TAG, "stream to %s", inet_ntoa(from.sin_addr));
                 s_call.slots = a;
                 s_mic.slots = b;
@@ -648,10 +749,10 @@ static void request_task(void *arg)
             continue;   // not addressed to this board
         }
         int len = snprintf(reply, sizeof(reply),
-            "{\"fw\":\"s3tap\",\"ok\":%d,\"boot\":%u,\"up_ms\":%lld,\"pins_ok\":%d,"
+            "{\"fw\":\"s3tap\",\"ok\":%d,\"boot\":%u,\"up_ms\":%lld,\"pins_ok\":%d,\"codec\":%d,"
             "\"call\":{\"frames\":%" PRIu32 ",\"sent\":%" PRIu32 ",\"send_fail\":%" PRIu32 ",\"ovf\":%" PRIu32 ",\"timeouts\":%" PRIu32 "},"
             "\"mic\":{\"frames\":%" PRIu32 ",\"sent\":%" PRIu32 ",\"send_fail\":%" PRIu32 ",\"ovf\":%" PRIu32 ",\"timeouts\":%" PRIu32 "}}",
-            ok, s_boot_id, esp_timer_get_time() / 1000, s_pins_ok,
+            ok, s_boot_id, esp_timer_get_time() / 1000, s_pins_ok, s_coded,
             s_call.total_frames, s_call.sent, s_call.send_fail, s_call.overflows, s_call.timeouts,
             s_mic.total_frames, s_mic.sent, s_mic.send_fail, s_mic.overflows, s_mic.timeouts);
         sendto(sock, reply, len, MSG_DONTWAIT, (struct sockaddr *)&from, from_len);
@@ -735,6 +836,7 @@ static int wifi_rssi(void) { return 0; }
 static int wifi_tx_power(void) { return -1; }
 static esp_err_t wifi_set_tx_power(int qdbm) { (void)qdbm; return ESP_ERR_NOT_SUPPORTED; }
 static int wifi_off_for(int seconds) { (void)seconds; return 3; }
+static int wifi_info(char *out, size_t cap) { return snprintf(out, cap, "{\"net\":\"eth\"}"); }
 
 #else
 
@@ -849,6 +951,23 @@ static esp_err_t wifi_set_tx_power(int qdbm)
     return err;
 }
 
+// u1-audio-fix 001: what the radio runs at, for the throughput of the streams. "UI": JSON of the access point's channel,
+// its second channel, our bandwidth and protocols, the PHY modes it offers, the RSSI.
+static int wifi_info(char *out, size_t cap)
+{
+    wifi_ap_record_t ap = {0};
+    wifi_bandwidth_t bw = 0;
+    uint8_t proto = 0;
+    esp_err_t e = esp_wifi_sta_get_ap_info(&ap);
+    esp_wifi_get_bandwidth(WIFI_IF_STA, &bw);
+    esp_wifi_get_protocol(WIFI_IF_STA, &proto);
+    return snprintf(out, cap,
+                    "{\"ap\":%d,\"ch\":%u,\"second\":%d,\"bw\":%d,\"proto\":%u,\"ap_b\":%u,\"ap_g\":%u,\"ap_n\":%u,"
+                    "\"rssi\":%d,\"auth\":%d}",
+                    e == ESP_OK, ap.primary, (int)ap.second, (int)bw, proto, ap.phy_11b, ap.phy_11g, ap.phy_11n, ap.rssi,
+                    (int)ap.authmode);
+}
+
 static volatile bool s_wifi_off_busy;
 static esp_timer_handle_t s_wifi_off_guard;
 
@@ -929,12 +1048,14 @@ void app_main(void)
     }
     if (nvs != ESP_OK) ESP_LOGE(TAG, "nvs: %s", esp_err_to_name(nvs));
 
+    esp_err_t q = txq_init();
+    if (q != ESP_OK) ESP_LOGE(TAG, "udp sender: %s, every stream packet is lost", esp_err_to_name(q));
     esp_err_t a = listener_init(&s_call, I2S_NUM_0, PIN_I2S_DSDIN);
     esp_err_t b = listener_init(&s_mic, I2S_NUM_1, PIN_I2S_ASDOUT);
     s_i2s_call_err = a;
     s_i2s_mic_err = b;
-    if (a == ESP_OK) xTaskCreatePinnedToCore(listener_task, "i2s_call", 4096, &s_call, 10, NULL, 1);
-    if (b == ESP_OK) xTaskCreatePinnedToCore(listener_task, "i2s_mic", 4096, &s_mic, 10, NULL, 1);
+    if (a == ESP_OK) xTaskCreatePinnedToCore(listener_task, "i2s_call", 6144, &s_call, 10, NULL, 1);
+    if (b == ESP_OK) xTaskCreatePinnedToCore(listener_task, "i2s_mic", 6144, &s_mic, 10, NULL, 1);
 
     esp_err_t e = net_init();
     s_eth_ok = (e == ESP_OK);   // the network driver, Wi-Fi or Ethernet; the name stays for the tools
@@ -971,11 +1092,14 @@ void app_main(void)
         snprintf(line + n, sizeof(line) - n,
                  " timeouts=%" PRIu32 "/%" PRIu32 " ovf=%" PRIu32 "/%" PRIu32 " send_fail=%" PRIu32 "/%" PRIu32
                  " sent=%" PRIu32 "/%" PRIu32 " streaming=%d pins_ok=%d uart tx=%d rx=%" PRIu32 " frames=%" PRIu32
-                 " bad=%" PRIu32 "/%" PRIu32 " lrelay_lost=%" PRIu32 " selftest=%s net=%s rssi=%d txp=%d",
+                 " bad=%" PRIu32 "/%" PRIu32 " lrelay_lost=%" PRIu32 " selftest=%s net=%s rssi=%d txp=%d"
+                 " txq=%" PRIu32 "/%d retry=%" PRIu32 " full=%" PRIu32 " old=%" PRIu32 " errno=%" PRIu32 " sentudp=%" PRIu32 "/%" PRIu32,
                  s_call.timeouts, s_mic.timeouts, s_call.overflows, s_mic.overflows, s_call.send_fail, s_mic.send_fail,
                  s_call.sent, s_mic.sent, streaming, s_pins_ok, s_tx_on, s_ctl_rx_bytes, s_ctl_parser.frames,
                  s_ctl_parser.bad_header, s_ctl_parser.bad_crc, s3_log_relay_lost(), s3_ota_selftest_name(),
-                 S3_NET_ETH ? "eth" : "wifi", wifi_rssi(), wifi_tx_power());
+                 S3_NET_ETH ? "eth" : "wifi", wifi_rssi(), wifi_tx_power(), s_txq_peak, TXQ_BUDGET, s_txq_retries,
+                 s_txq_full, s_txq_old, s_txq_errno, s_sent_udp, s_sent_fail);
+        s_txq_peak = 0;
         s3_log_line("%s", line);
     }
 }
