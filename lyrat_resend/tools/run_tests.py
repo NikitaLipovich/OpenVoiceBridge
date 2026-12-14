@@ -169,6 +169,11 @@ CHECKS = [
                      "save of what differs only, defaults/reset, nosave; hp_tune.py against it (lost answer asked again "
                      "with the same seq, calibration JSON, keys); the glue in main.c",
        "test_tune_params", TESTS, 300, 2),
+    ut("hp_path", "the headphone path of U1 (plan u1-audio-fix goal 005): the firmware's hp_path.c on the PC (hphost.dll, "
+                 "built on first use): volume ramp without steps, fade in/out of a stream, limiter under the amplifier's "
+                 "ceiling (nhpt/tda1308), gate to exact zeros in pauses, spike repair that leaves loud high tones alone, "
+                 "DC block, low-pass; the glue in main.c/hp_path_ctl.c",
+       "test_hp_path", TESTS, 300, 2),
     ut("updater", "the LyraT through its updater vs the simulator: image over Wi-Fi, a bad image kept out, no network "
                   "then the UART way, fw.py --via auto, every start through the updater (goal 096)",
        "test_updater", TESTS, 1500, 74, images=True,
