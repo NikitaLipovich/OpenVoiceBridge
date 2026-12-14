@@ -2884,6 +2884,12 @@ static void log_boot_straps(void)
              (sdio & RTC_CNTL_SDIO_FORCE) ? "rtc" : (efuse_ll_get_sdio_force() ? "efuse" : "strap"), sdio,
              (int)efuse_ll_get_sdio_force(), (int)efuse_ll_get_sdio_tieh(),
              (int)((REG_READ(GPIO_IN_REG) >> 12) & 1));
+    // Bench lesson 2026-12-14: a wire on P12 (between P14 and P13 on J2) pulls MTDI high at reset -> VDD_SDIO 1.8 V ->
+    // the PSRAM init kills the flash bus (panic in psram_*). Say it plainly in the first lines of the log.
+    if ((strap & BIT(5)) || cfg.tieh == RTC_VDDSDIO_TIEH_1_8V) {
+        ESP_LOGE(TAG, "BOOT strap: GPIO12 (MTDI) was HIGH at reset -> flash/PSRAM 1.8 V; nothing may be connected to P12 "
+                 "(between P14 and P13 on J2)");
+    }
     // The flash side (RESEARCH A4 of u1-panic): JEDEC ID, read mode of the driver, package, the eFuse flash pins
     // (0 = the default pins), SPI0 (cache) control/user/user1/clock and the drive strength of the flash pins 6..11.
     uint32_t jedec = 0;

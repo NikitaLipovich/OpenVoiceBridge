@@ -1,4 +1,6 @@
 // PSRAM start guard, see psram_guard.h and docs/PSRAM_GUARD.md.
+#include "soc/gpio_reg.h"
+#include "soc/soc.h"
 #include "psram_guard.h"
 
 #include <stdio.h>
@@ -161,8 +163,13 @@ const char *psram_guard_path_name(psram_path_t p)
 
 void psram_guard_log(void)
 {
-    char line[200];
-    psram_guard_format(line, sizeof(line));
+    char line[240];
+    int n = psram_guard_format(line, sizeof(line));
+    // MTDI (GPIO12) latched high = VDD_SDIO 1.8 V: the usual cause of a failed PSRAM init on a WROVER (bench 2026-12-14).
+    if (psram_guard_path() != PSRAM_PATH_NORMAL && psram_guard_path() != PSRAM_PATH_OFF && n > 0 && n < (int)sizeof(line)
+        && (REG_READ(GPIO_STRAP_REG) & BIT(5))) {
+        snprintf(line + n, sizeof(line) - n, " strap=GPIO12-HIGH(1.8V: check P12)");
+    }
     if (psram_guard_path() == PSRAM_PATH_NORMAL || psram_guard_path() == PSRAM_PATH_OFF) ESP_LOGI("MAIN", "%s", line);
     else ESP_LOGW("MAIN", "%s", line);
 }
