@@ -73,9 +73,10 @@ void hp_path_start(void)
                             .def = d.gate_db, .apply = ap_gate_db});
     tp_register(&(tp_def_t){.name = "hp_gate_ms", .type = TP_FLOAT, .min = 20, .max = 3000, .step = 20,
                             .def = d.gate_ms, .apply = ap_gate_ms});
-    // Incident 001: I2S clock source (0 PLL_F160M as before, 1 APLL); switched live for an A/B by ear
+    // Incident 001: I2S clock source (0 PLL_F160M as before, 1 APLL); switched live for an A/B by ear,
+    // nosave (005 #003): a reset always brings the old clock back
     tp_register(&(tp_def_t){.name = "hp_apll", .type = TP_BOOL, .min = 0, .max = 1, .step = 1, .def = 0,
-                            .apply = ap_apll});
+                            .flags = TP_NOSAVE, .apply = ap_apll});
 }
 
 void hp_path_run(const int16_t *mono, int16_t *stereo, size_t n, bool first, size_t real)

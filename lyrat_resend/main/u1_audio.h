@@ -27,6 +27,7 @@ float u1_audio_vol_db(void);           // the volume now in effect, dB (U1_VOL_D
 // limiter; u1_audio_write then writes the samples at unity.
 void u1_audio_vol_in_path(bool on);
 // Goal u1-audio-fix/005 incident 001: the I2S clock from the APLL (exact 1.024 MHz BCLK for the PLL of the PCM5102A)
-// or from PLL_F160M (fractional divider, the default). Changes at run time; returns the source now in use.
+// or from PLL_F160M (fractional divider, the default). Only asks: the writer makes the change before its next frame
+// (none while no sound goes to the DAC). Returns the source asked for.
 bool u1_audio_set_apll(bool on);
 int u1_audio_mic_slot(void);           // slot the microphone was found in last: 0 left, 1 right
